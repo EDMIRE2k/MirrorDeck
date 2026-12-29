@@ -1,6 +1,7 @@
 using System;
 using System.Threading;
 using System.Threading.Tasks;
+using System.Diagnostics;
 using MirrorDeck.Core.Models;
 using MirrorDeck.Core.Services;
 using NAudio.CoreAudioApi;
@@ -15,7 +16,22 @@ public sealed class WasapiAudioPassthroughSession : IAudioPassthroughSession, IA
 
 	private readonly object _sync = new object();
 
-	private WasapiCapture? _capture;
+    private IWaveIn? _capture;
+    private MMDevice? _inputEndpoint, _outputEndpoint;
+    private long _lastPacketTick;
+    private float _peak;
+    private string _failure = "";
+    public AudioSessionStatus Status
+    {
+        get
+        {
+            bool receiving = IsRunning && Stopwatch.GetTimestamp() - Interlocked.Read(ref _lastPacketTick) < Stopwatch.Frequency * 2;
+            float peak = receiving ? Volatile.Read(ref _peak) : 0;
+            string failure = Volatile.Read(ref _failure);
+            return new(IsRunning, receiving, peak, failure.Length != 0 ? failure : !IsRunning ? "Audio stopped" : !receiving
+                ? "No audio packets" : peak > .002f ? "Audio signal" : "Silent input");
+        }
+    }
 
 	private WasapiOut? _output;
 
@@ -34,6 +50,19 @@ public sealed class WasapiAudioPassthroughSession : IAudioPassthroughSession, IA
 	private DateTimeOffset _lastTelemetryUtc = DateTimeOffset.MinValue;
 
 	public bool IsRunning { get; private set; }
+    private volatile RecordingAudio? _recordingTap;
+    public RecordingAudio? RecordingTap { set => _recordingTap = value; }
+
+    private sealed class RecordingMonitor(ISampleProvider source, WasapiAudioPassthroughSession session) : ISampleProvider
+    {
+        public WaveFormat WaveFormat => source.WaveFormat;
+        public int Read(float[] buffer, int offset, int count)
+        {
+            int read = source.Read(buffer, offset, count);
+            session._recordingTap?.Push(buffer, offset, read, WaveFormat.SampleRate, WaveFormat.Channels);
+            return read;
+        }
+    }
 
 	public WasapiAudioPassthroughSession(IAppLogger logger)
 	{
@@ -48,11 +77,22 @@ public sealed class WasapiAudioPassthroughSession : IAudioPassthroughSession, IA
 			lock (_sync)
 			{
 				StopInternal();
+                try
+                {
+				_failure = "";
 				_settings = CopySettings(settings);
+                settings = _settings;
 				using MMDeviceEnumerator mMDeviceEnumerator = new MMDeviceEnumerator();
-				MMDevice device = mMDeviceEnumerator.GetDevice(inputDevice.Id);
-				MMDevice mMDevice = (((object)outputDevice == null) ? mMDeviceEnumerator.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia) : mMDeviceEnumerator.GetDevice(outputDevice.Id));
-				_capture = new WasapiCapture(device);
+                _outputEndpoint = outputDevice == null || outputDevice.Id == AudioDeviceInfo.DefaultOutputId
+                    ? mMDeviceEnumerator.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia) : mMDeviceEnumerator.GetDevice(outputDevice.Id);
+                MMDevice mMDevice = _outputEndpoint;
+                if (inputDevice.IsDirectShow)
+                    _capture = new DirectShowAudioCapture(inputDevice.Id.Substring(AudioDeviceInfo.DirectShowPrefix.Length));
+                else
+                {
+                    _inputEndpoint = mMDeviceEnumerator.GetDevice(inputDevice.Id);
+                    _capture = new WasapiCapture(_inputEndpoint);
+                }
 				WaveFormat mixFormat = mMDevice.AudioClient.MixFormat;
 				_buffer = new BufferedWaveProvider(_capture.WaveFormat)
 				{
@@ -78,19 +118,28 @@ public sealed class WasapiAudioPassthroughSession : IAudioPassthroughSession, IA
 					_dropBytesRemaining = AlignBytes(_capture.WaveFormat.AverageBytesPerSecond * Math.Abs(settings.DelayMilliseconds) / 1000, _capture.WaveFormat.BlockAlign);
 				}
 				ISampleProvider sampleProvider = _buffer.ToSampleProvider();
-				if (settings.ChannelMode == AudioChannelMode.Mono && sampleProvider.WaveFormat.Channels == 2)
+				if (settings.ChannelMode == AudioChannelMode.Mono && sampleProvider.WaveFormat.Channels != 1)
 				{
-					sampleProvider = new StereoToMonoSampleProvider(sampleProvider);
+					sampleProvider = new AudioChannelMixer(sampleProvider, 1);
 				}
 				sampleProvider = MatchOutputFormat(sampleProvider, mixFormat);
+                var meter = new MeteringSampleProvider(sampleProvider);
+                meter.StreamVolume += (_, args) =>
+                {
+                    float value = 0;
+                    foreach (float channel in args.MaxSampleValues) value = Math.Max(value, Math.Abs(channel));
+                    Volatile.Write(ref _peak, Math.Clamp(value, 0, 1));
+                };
+				sampleProvider = meter;
 				_volumeProvider = new VolumeSampleProvider(sampleProvider)
 				{
 					Volume = ((settings.Muted || !settings.Enabled) ? 0f : ((float)Math.Clamp(settings.Volume, 0.0, 2.0)))
 				};
 				_output = new WasapiOut(mMDevice, AudioClientShareMode.Shared, useEventSync: true, 30);
-				_output.Init(_volumeProvider);
+				_output.Init(new RecordingMonitor(_volumeProvider, this));
 				_capture.DataAvailable += OnDataAvailable;
 				_capture.RecordingStopped += OnRecordingStopped;
+                _output.PlaybackStopped += OnPlaybackStopped;
 				_output.Play();
 				_capture.StartRecording();
 				IsRunning = true;
@@ -98,6 +147,13 @@ public sealed class WasapiAudioPassthroughSession : IAudioPassthroughSession, IA
 				_receivedBytes = 0L;
 				_receivedBuffers = 0;
 				_logger.Info($"Started audio passthrough: {inputDevice.Name} [{DescribeWaveFormat(_capture.WaveFormat)}] -> {mMDevice.FriendlyName} [mix {DescribeWaveFormat(mixFormat)}], volume={settings.Volume:0.00}, muted={settings.Muted}, playback={_output.PlaybackState}");
+                }
+                catch (Exception ex)
+                {
+                    StopInternal();
+                    _failure = "Audio unavailable: " + ex.Message;
+                    throw;
+                }
 			}
 		}, cancellationToken);
 	}
@@ -123,26 +179,13 @@ public sealed class WasapiAudioPassthroughSession : IAudioPassthroughSession, IA
 		}, cancellationToken);
 	}
 
-	public void UpdateSettings(AudioSettings settings)
-	{
-		if (!Monitor.TryEnter(_sync))
-		{
-			_logger.Info("Skipped live audio settings update because audio graph is busy.");
-			return;
-		}
-		try
-		{
-			_settings = CopySettings(settings);
-			if (_volumeProvider != null)
-			{
-				_volumeProvider.Volume = ((settings.Muted || !settings.Enabled) ? 0f : ((float)Math.Clamp(settings.Volume, 0.0, 2.0)));
-			}
-		}
-		finally
-		{
-			Monitor.Exit(_sync);
-		}
-	}
+    public void UpdateSettings(AudioSettings settings)
+    {
+        var copy = CopySettings(settings);
+        Volatile.Write(ref _settings, copy);
+        var volume = _volumeProvider;
+        if (volume != null) volume.Volume = copy.Muted || !copy.Enabled ? 0 : (float)copy.Volume;
+    }
 
 	public async ValueTask DisposeAsync()
 	{
@@ -171,6 +214,7 @@ public sealed class WasapiAudioPassthroughSession : IAudioPassthroughSession, IA
 				}
 				if (num2 > 0)
 				{
+                    Interlocked.Exchange(ref _lastPacketTick, Stopwatch.GetTimestamp());
 					_buffer.AddSamples(e.Buffer, num, num2);
 					_receivedBytes += num2;
 					_receivedBuffers++;
@@ -186,15 +230,27 @@ public sealed class WasapiAudioPassthroughSession : IAudioPassthroughSession, IA
 
 	private void OnRecordingStopped(object? sender, StoppedEventArgs e)
 	{
+        IsRunning = false;
 		if (e.Exception != null)
 		{
+            _failure = "Input disconnected or unavailable";
 			_logger.Error("Audio capture stopped unexpectedly.", e.Exception);
 		}
 	}
+    private void OnPlaybackStopped(object? sender, StoppedEventArgs e)
+    {
+        IsRunning = false;
+        if (e.Exception != null)
+        {
+            _failure = "Output disconnected or unavailable";
+            _logger.Error("Audio playback stopped unexpectedly.", e.Exception);
+        }
+    }
 
 	private void StopInternal()
 	{
 		IsRunning = false;
+        if (_output != null) _output.PlaybackStopped -= OnPlaybackStopped;
 		if (_capture != null)
 		{
 			_capture.DataAvailable -= OnDataAvailable;
@@ -220,6 +276,11 @@ public sealed class WasapiAudioPassthroughSession : IAudioPassthroughSession, IA
 		_output?.Dispose();
 		_capture = null;
 		_output = null;
+        _inputEndpoint?.Dispose(); _inputEndpoint = null;
+        _outputEndpoint?.Dispose(); _outputEndpoint = null;
+        Interlocked.Exchange(ref _lastPacketTick, 0);
+        Volatile.Write(ref _peak, 0);
+        _failure = "";
 		_buffer = null;
 		_volumeProvider = null;
 		_dropBytesRemaining = 0;
@@ -244,7 +305,8 @@ public sealed class WasapiAudioPassthroughSession : IAudioPassthroughSession, IA
 		}
 		else if (samples.WaveFormat.Channels != outputMixFormat.Channels)
 		{
-			_logger.Info($"Audio channel count differs from output mix ({samples.WaveFormat.Channels} -> {outputMixFormat.Channels}); using source channel layout.");
+            _logger.Info($"Audio channel mapping enabled ({samples.WaveFormat.Channels} -> {outputMixFormat.Channels}).");
+            samples = new AudioChannelMixer(samples, outputMixFormat.Channels);
 		}
 		return samples;
 	}
@@ -282,9 +344,9 @@ public sealed class WasapiAudioPassthroughSession : IAudioPassthroughSession, IA
 		return new AudioSettings
 		{
 			Enabled = settings.Enabled,
-			Volume = settings.Volume,
+			Volume = double.IsFinite(settings.Volume) ? Math.Clamp(settings.Volume, 0, 2) : 1,
 			Muted = settings.Muted,
-			DelayMilliseconds = settings.DelayMilliseconds,
+			DelayMilliseconds = Math.Clamp(settings.DelayMilliseconds, -200, 500),
 			ChannelMode = settings.ChannelMode
 		};
 	}

@@ -18,6 +18,9 @@
     <RootNamespace />
   </PropertyGroup>
   <ItemGroup>
+    <EmbeddedResource Include="$(PreviewShaderDir)\*.cso" Condition="'$(PreviewShaderDir)' != ''">
+      <LogicalName>Shaders.%(Filename)%(Extension)</LogicalName>
+    </EmbeddedResource>
     <Compile Remove="ApplicationConfiguration.cs" />
     <EmbeddedResource Include="Shaders\**\*.h;Shaders\**\*.hlsl" />
     <None Remove="MirrorDeck.PreviewHost.Resources.MirrorDeck.PreviewHost.ico" />
@@ -38,6 +41,9 @@
     </Reference>
     <Reference Include="SharpGen.Runtime">
       <HintPath>..\..\lib\SharpGen.Runtime.dll</HintPath>
+    </Reference>
+    <Reference Include="SharpGen.Runtime.COM">
+      <HintPath>..\..\lib\SharpGen.Runtime.COM.dll</HintPath>
     </Reference>
     <ProjectReference Include="..\MirrorDeck.Core\MirrorDeck.Core.csproj" />
     <Reference Include="Vortice.Mathematics">

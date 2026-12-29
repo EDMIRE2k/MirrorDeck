@@ -6,9 +6,9 @@ public sealed class WindowSettings
 
 	public double? Top { get; set; }
 
-	public double Width { get; set; } = 1280.0;
+	public double Width { get; set; } = 1000.0;
 
-	public double Height { get; set; } = 760.0;
+	public double Height { get; set; } = 720.0;
 
 	public bool AlwaysOnTop { get; set; }
 

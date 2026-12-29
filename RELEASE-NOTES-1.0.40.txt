@@ -1,0 +1,17 @@
+MirrorDeck 1.0.40 - Experimental standalone FSR 3.1 frame generation
+
+- Added a separate Display > Responsiveness switch for 2x FSR 3.1 frame
+  generation, OFF by default. Works independently of the scaling filter.
+- Live enable/disable, interpolation-history reset on resize and input
+  changes, and normal-presentation fallback for missing/unsupported runtime.
+- Bundles the unmodified AMD-signed FSR 3.1.4 runtime and its MIT license.
+- Does not require an RTX card. ReShade remains optional/uninstalled by
+  default; its add-ons, presets and settings are retained. FG is bypassed
+  when ReShade is loaded to avoid competing swapchain hooks.
+- Existing native DLSS controls, saved device settings and the disabled
+  frame-pacing path are retained. The FPS overlay reports real frames.
+
+Experimental: captured video has no engine motion vectors or depth. This
+mode relies on AMD optical flow and may show artifacts. Prefer 60 FPS input
+and a 120 Hz+ display. It adds GPU work/latency rather than making the source
+game more responsive. See FSR-FRAME-GENERATION.txt before testing.

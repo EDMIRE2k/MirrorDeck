@@ -1,0 +1,43 @@
+MirrorDeck 1.0.39 - DLSS 5 ghosting correction
+
+The 1.0.38 smoothing pass could keep old neural edits when a different
+surface had similar brightness, or when foreground/background motion mixed.
+This update validates RGB source correspondence and optical-flow confidence,
+rejects history at motion boundaries, and shortens retention during motion.
+It uses existing source/guide textures: no new queued frame or GPU pass.
+Static smoothing, settings, add-ons, presets and ReShade compatibility remain.
+ReShade is not installed in the clean release.
+
+Verification
+- Ten isolated GPU shader cases cover chromatic disocclusion, unreliable
+  flow, crossing edges, tracked movement, static smoothing, reset, bypass,
+  off-screen history and scene cuts. The old shader fails the new ghosting
+  expectations; the new shader passes all ten with a clean DX12 debug layer.
+- In the equal-brightness test, stale history contribution falls from
+  0.015 to 0.000 RGB units; beside a bright edge, from 0.05625 to 0.000.
+  These measure this stabilizer, not every artifact from the neural model.
+- Pan tests still reduce edit variation versus pre-stabilization 1.0.37:
+  about 27% at 0.75 pixels/frame and 18% at 3 pixels/frame. This deliberately
+  sacrifices some 1.0.38 motion smoothing to reduce persistence/trailing.
+  Stationary variation is unchanged from 1.0.38.
+- RTX 5070 Ti, 1080p input AND neural working size, Cinematic style, single
+  pass, 4K surface: short-test GPU-complete wall time median 7.44 ms,
+  p95 9.84 ms. Timing is not an all-GPU performance guarantee.
+- Full 1080p NR at fullscreen 1440p held 59.83-60.23 submitted FPS after
+  warm-up in the corrected synthetic-source test, including live controls.
+  This is CPU submission timing, not a claim of perfect display scanout.
+
+Captured video still lacks geometric depth and engine motion vectors.
+The experimental neural model can produce artifacts independently of this
+stabilizer. Test the same moving scene; not a promise of zero ghosting.
+Your existing portable/settings remain available for comparison.
+
+Developer regression commands (from source root)
+cmake -S native -B native/build -A x64 -DMIRRORDECK_BUILD_SHADER_TESTS=ON
+cmake --build native/build --config Release
+native\build\Release\MirrorDeck.NrTemporalTests.exe native\NrTemporal.hlsl
+MirrorDeck.PacingTests.exe --nr-motion --debug-gpu --compare-baseline
+MirrorDeck.PacingTests.exe --native-nr --nr-native-size --debug-gpu
+MirrorDeck.PacingTests.exe --gpu --nr-smoke --1080p --nr-native-size --debug-gpu
+Pacing tests require the model/native runtime in their build output folder;
+--compare-baseline requires metrics from the same pre-stabilization fixture.

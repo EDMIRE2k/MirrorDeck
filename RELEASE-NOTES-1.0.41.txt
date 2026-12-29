@@ -1,0 +1,26 @@
+MirrorDeck 1.0.41 - Capture and audio refinements
+
+- Removed experimental frame generation, its control, native integration
+  and bundled interpolation runtime. Old enabled settings are ignored.
+- Added DirectShow audio-input enumeration and PCM routing for drivers
+  that do not expose their capture audio as a Windows WASAPI endpoint.
+- Fresh setups no longer select an unrelated microphone automatically.
+  Saved choices remain respected; missing saved inputs remain unavailable
+  instead of silently switching to another recording device.
+- Added source matching, input signal status/meter, a quiet output test,
+  Windows-default playback selection and audio-only restart.
+- Fixed partial audio-start cleanup and stopped-stream status. Audio
+  monitoring opt-outs are respected. Delay changes restart audio only.
+- Added multichannel-to-stereo downmix, preserving center-channel dialogue,
+  and routing from stereo to multichannel playback devices.
+- Refined capture layout: source/format summary, side-by-side video and
+  audio on wider windows, stacked sections on narrow windows, numeric
+  volume/delay readouts, and collapsible audio timing settings.
+- Added Copy setup summary in Advanced; no paths, IDs or logs are copied.
+- Retained the pre-frame-generation video presentation path, native DLSS,
+  saved preferences, ReShade add-ons and presets.
+
+Not new in this release: end-to-end HDR or AMD FSR 4.1. Current output is
+explicitly identified as SDR / 8-bit. Radeon users retain the existing
+spatial scaling filters. The reported AVerMedia hardware was not available
+locally; its particular driver/audio-pin behavior still needs beta testing.

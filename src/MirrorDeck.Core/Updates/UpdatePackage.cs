@@ -17,11 +17,16 @@ public static class UpdatePackage
         var p = relative.Replace('\\', '/');
         string name = Path.GetFileName(p);
         return name.Equals("MirrorDeck.settings.json", StringComparison.OrdinalIgnoreCase) ||
+            name.Equals("media-progress.json", StringComparison.OrdinalIgnoreCase) ||
+            name.Equals("media-queue.json", StringComparison.OrdinalIgnoreCase) ||
+            name.Equals("settings.json", StringComparison.OrdinalIgnoreCase) ||
+            name.Equals("dlss5-feed.cfg", StringComparison.OrdinalIgnoreCase) ||
             name.Equals("preview-render-settings.json", StringComparison.OrdinalIgnoreCase) ||
             name.Equals("MirrorDeck.portable", StringComparison.OrdinalIgnoreCase) ||
             name.EndsWith(".ini", StringComparison.OrdinalIgnoreCase) || name.EndsWith(".addon64", StringComparison.OrdinalIgnoreCase) ||
             name.EndsWith(".log", StringComparison.OrdinalIgnoreCase) ||
             p.Split('/').Any(part => part.Equals("configs", StringComparison.OrdinalIgnoreCase) ||
+                part.Equals("luts", StringComparison.OrdinalIgnoreCase) ||
                 part.Equals("presets", StringComparison.OrdinalIgnoreCase) || part.Equals("reshade-shaders", StringComparison.OrdinalIgnoreCase)) ||
             Regex.IsMatch(name, "^(dxgi|d3d11|d3d10|d3d9|opengl32|ReShade64|ReShade32)\\.dll$", RegexOptions.IgnoreCase);
     }
@@ -116,12 +121,37 @@ public static class UpdatePackage
         Visit(from);
     }
 
-    public static string Install(string package, string destination)
+    public static string ValidateDestination(string destination)
     {
         destination = Path.TrimEndingDirectorySeparator(Path.GetFullPath(destination));
         RejectLinks(destination);
         if (destination == Path.GetPathRoot(destination) || !File.Exists(Path.Combine(destination, "MirrorDeck.App.exe")) || !File.Exists(Path.Combine(destination, "MirrorDeck.Core.dll")))
             throw new IOException("Update destination is not an existing MirrorDeck application.");
+        return destination;
+    }
+
+    public static void CheckInstallAccess(string destination)
+    {
+        destination = ValidateDestination(destination);
+        // Check access before closing the app. Directory replacement also needs
+        // permission in its parent, not just write access to the executable folder.
+        foreach (string folder in new[] { destination, Path.GetDirectoryName(destination)! })
+        {
+            string probe = Path.Combine(folder, ".MirrorDeck-update-check-" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                using var file = new FileStream(probe, FileMode.CreateNew, FileAccess.Write, FileShare.None, 1, FileOptions.DeleteOnClose);
+            }
+            catch (Exception ex) when (ex is UnauthorizedAccessException or IOException)
+            {
+                throw new IOException("The update cannot write to " + folder + ". Check folder permissions or run MirrorDeck as administrator. Nothing was installed.", ex);
+            }
+        }
+    }
+
+    public static string Install(string package, string destination)
+    {
+        destination = ValidateDestination(destination);
         string suffix = Guid.NewGuid().ToString("N");
         string stage = destination + ".update-" + suffix;
         string backup = destination + ".backup-" + DateTime.Now.ToString("yyyyMMdd-HHmmss") + "-" + suffix.Substring(0, 6);

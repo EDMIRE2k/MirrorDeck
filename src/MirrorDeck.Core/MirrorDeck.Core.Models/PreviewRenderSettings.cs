@@ -2,8 +2,53 @@ using System;
 
 namespace MirrorDeck.Core.Models;
 
-public sealed class PreviewRenderSettings
+public sealed partial class PreviewRenderSettings
 {
+    public PreviewRenderSettings HdrWorkingCopy(bool protectNeural)
+    {
+        var pass = (PreviewRenderSettings)MemberwiseClone();
+        pass.Output = new() { AspectMode=AspectMode.Stretch, PreserveAspectRatio=false };
+        pass.Scaling = Scaling.Copy();
+        pass.Scaling.IntegerScaling=false;
+        pass.Scaling.BlackBars=false;
+        // Framing, comparison and global masks belong to the HDR composite.
+        pass.Picture = protectNeural ? new PictureTools
+        {
+            ProtectNeuralLayersOnly=true, Protection=Picture.Protection, Left=Picture.Left, Top=Picture.Top,
+            Width=Picture.Width, Height=Picture.Height, Feather=Picture.Feather
+        } : new();
+        return pass;
+    }
+
+    public PreviewRenderSettings WithPictureEdit(PreviewCommand command, long payload)
+    {
+        var copy = (PreviewRenderSettings)MemberwiseClone();
+        copy.Scaling = Scaling.Copy();
+        copy.Output = Output.Copy();
+        copy.Picture = Picture.Copy();
+        return QuickPictureEdit.Set(command,payload,copy.Scaling,copy.Picture,copy.Output) ? copy : this;
+    }
+
+    public PreviewRenderSettings WithFraming(long value)
+    {
+        var next = (PreviewRenderSettings)MemberwiseClone();
+        next.Picture = Picture.Copy();
+        next.Picture.ApplyFraming(value);
+        return next;
+    }
+
+    public PictureTools Picture { get; set; } = new();
+    public string GraphicsAdapter { get; set; } = "";
+    public string? LookName { get; set; }
+    public bool HasLooks { get; set; }
+    public EffectChain Chain { get; set; } = new();
+    public bool MonitorMuted { get; set; }
+    public bool MonitorAvailable { get; set; } = true;
+    public double MonitorVolume { get; set; }
+    public DeckMotion Motion { get; set; }
+    public int Accent { get; set; } = 0xff9a4b;
+    public RecordingSettings Recording { get; set; } = new();
+    public MediaSettings Media { get; set; } = new();
     public PreviewWindowSettings Window { get; set; } = new();
     public int WindowWidth { get; set; }
     public int WindowHeight { get; set; }
@@ -16,6 +61,8 @@ public sealed class PreviewRenderSettings
 	public bool VSyncEnabled { get; set; }
 
 	public int FpsCap { get; set; }
+    public int MotionMultiplier { get; set; } = 1;
+    public bool SkipStaticFrames { get; set; } = true;
 
 	public bool DropLateFrames { get; set; } = true;
 
@@ -35,22 +82,28 @@ public sealed class PreviewRenderSettings
 	{
 		return new PreviewRenderSettings
 		{
-            Window = new PreviewWindowSettings { AlwaysOnTop = settings.PreviewWindow.AlwaysOnTop, Borderless = settings.PreviewWindow.Borderless, Opacity = settings.PreviewWindow.Opacity },
+            GraphicsAdapter = settings.GraphicsAdapter,
+            Window = new PreviewWindowSettings
+            {
+                AlwaysOnTop = settings.PreviewWindow.AlwaysOnTop, Borderless = settings.PreviewWindow.Borderless,
+                ShowRecorder = settings.PreviewWindow.ShowRecorder,
+                ShowNotices = settings.PreviewWindow.ShowNotices,
+                Opacity = settings.PreviewWindow.Opacity, ShowControls = settings.PreviewWindow.ShowControls, ClickToPause = settings.PreviewWindow.ClickToPause
+            },
+            MonitorMuted = settings.Audio.Muted || !settings.Audio.Enabled,
+            MonitorAvailable = settings.Audio.Enabled &&
+                (settings.CaptureSourceType == CaptureSourceType.VideoDevices || settings.MonitorExternalInput),
+            MonitorVolume = settings.Audio.Volume, Motion = settings.Appearance.Motion,
+            Accent = settings.Appearance.AccentRgb,
 			DisableProcessing = (!settings.Enhancement.Enabled || settings.Latency.DisableProcessing),
 			LowLatencyMode = settings.Latency.LowLatencyMode,
 			FrameBufferCount = settings.Latency.FrameBufferCount,
 			VSyncEnabled = settings.Latency.VSyncEnabled,
 			FpsCap = settings.Latency.FpsCap,
+            MotionMultiplier = Math.Clamp(settings.Latency.MotionMultiplier, 1, 4),
+            SkipStaticFrames = settings.Latency.SkipStaticFrames,
 			DropLateFrames = settings.Latency.DropLateFrames,
-			Output = new OutputSettings
-			{
-				ProcessingMaxHeight = settings.Output.ProcessingMaxHeight,
-				ResolutionMode = settings.Output.ResolutionMode,
-				CustomWidth = settings.Output.CustomWidth,
-				CustomHeight = settings.Output.CustomHeight,
-				PreserveAspectRatio = settings.Output.PreserveAspectRatio,
-				AspectMode = settings.Output.AspectMode
-			},
+            Output = settings.Output.Copy(),
 			Scaling = new ScalingSettings
 			{
                 Neural = (settings.Scaling.Neural ?? new()).Copy(),
@@ -61,20 +114,20 @@ public sealed class PreviewRenderSettings
 				Debanding = settings.Scaling.Debanding,
 				UpscaleStrength = settings.Scaling.UpscaleStrength,
                 DlssOutputResolution = settings.Scaling.DlssOutputResolution,
+                FsrOutputResolution = settings.Scaling.FsrOutputResolution,
+                FsrSharpness = settings.Scaling.FsrSharpness,
+                XeOutputResolution = settings.Scaling.XeOutputResolution,
+                XeSharpness = settings.Scaling.XeSharpness,
                 DlssSharpness = settings.Scaling.DlssSharpness,
                 DlssModel = settings.Scaling.DlssModel,
                 DlssMotionQuality = settings.Scaling.DlssMotionQuality,
                 DlssDetailProtection = settings.Scaling.DlssDetailProtection
 			},
-			Color = new ColorSettings
-			{
-				Brightness = settings.Color.Brightness,
-				Contrast = settings.Color.Contrast,
-				Saturation = settings.Color.Saturation,
-				Gamma = settings.Color.Gamma,
-				Hue = settings.Color.Hue,
-				RgbRange = settings.Color.RgbRange
-			},
+            Picture = settings.Picture.Copy(),
+            Chain = settings.Chain.ForRendering(),
+            Recording = settings.Recording.Copy(),
+            Media = settings.Media.Copy(),
+            Color = settings.Color.Copy(),
 			Enhancement = new EnhancementSettings
 			{
 				Enabled = settings.Enhancement.Enabled,
@@ -85,20 +138,14 @@ public sealed class PreviewRenderSettings
 			},
 			CaptureOverlay = new CaptureOverlaySettings
 			{
+                DesktopFps = settings.CaptureOverlay.DesktopFps,
+                DirectTransfer = settings.CaptureOverlay.DirectTransfer,
 				ShowFramerate = settings.CaptureOverlay.ShowFramerate,
 				FramerateCorner = settings.CaptureOverlay.FramerateCorner,
 				FramerateScale = Math.Clamp(settings.CaptureOverlay.FramerateScale, 0.75, 2.0),
 				CaptureMousePointer = settings.CaptureOverlay.CaptureMousePointer
 			},
-			Hotkeys = new HotkeySettings
-			{
-				Fullscreen = (string.IsNullOrWhiteSpace(settings.Hotkeys.Fullscreen) ? "F11" : settings.Hotkeys.Fullscreen),
-				Mute = (string.IsNullOrWhiteSpace(settings.Hotkeys.Mute) ? "Ctrl+M" : settings.Hotkeys.Mute),
-				StatsOverlay = (string.IsNullOrWhiteSpace(settings.Hotkeys.StatsOverlay) ? "Ctrl+T" : settings.Hotkeys.StatsOverlay),
-				AlwaysOnTop = (string.IsNullOrWhiteSpace(settings.Hotkeys.AlwaysOnTop) ? "Ctrl+P" : settings.Hotkeys.AlwaysOnTop),
-				Screenshot = (string.IsNullOrWhiteSpace(settings.Hotkeys.Screenshot) ? "Ctrl+S" : settings.Hotkeys.Screenshot),
-				RelaunchPreview = (string.IsNullOrWhiteSpace(settings.Hotkeys.RelaunchPreview) ? "Ctrl+R" : settings.Hotkeys.RelaunchPreview)
-			}
+            Hotkeys = settings.Hotkeys.Copy()
 		};
 	}
 }

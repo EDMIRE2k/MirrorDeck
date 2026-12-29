@@ -5,7 +5,6 @@ using System.Runtime.InteropServices;
 using MirrorDeck.Core.Models;
 using MirrorDeck.Rendering.Layout;
 using SharpGen.Runtime;
-using Vortice.D3DCompiler;
 using Vortice.DXGI;
 using Vortice.Direct3D;
 using Vortice.Direct3D11;
@@ -16,6 +15,7 @@ namespace MirrorDeck.PreviewHost;
 internal sealed class D3D11PreviewRenderer : IPreviewRenderer, IDisposable
 {
     private PresentationWait? _presentationWait;
+    public IOutputSink? Snapshot { get; set; }
     public bool WaitForPresentation(CancellationToken token) => _presentationWait?.Wait(token) ?? true;
     public bool TryGetDisplayStatistics(out DisplayedFrameStatistics statistics)
     {
@@ -72,8 +72,13 @@ internal sealed class D3D11PreviewRenderer : IPreviewRenderer, IDisposable
 		public float DisableProcessing;
 
 		public float UpscaleStrength;
+        public System.Numerics.Vector4 Hdr;
+        public PictureConstants Picture;
 	}
 
+    private readonly PreviewLut _lut;
+    private ID3D11Texture2D? _lutTexture;
+    private ID3D11ShaderResourceView? _lutView;
 	private readonly ID3D11Device _device;
 
 	private readonly ID3D11DeviceContext _context;
@@ -113,12 +118,15 @@ internal sealed class D3D11PreviewRenderer : IPreviewRenderer, IDisposable
 	internal static string ShaderSource => PreviewShaders.Source;
 
     private bool _nativeRequested;
-	public string BackendName => _nativeRequested ? "D3D11 / native DLSS requires DX12: bilinear fallback" : "D3D11";
+	public string BackendName => (_nativeRequested ? "D3D11 / native scaling requires DX12: bilinear fallback" : "D3D11") +
+        (_lut.Missing ? " / LUT bypassed (missing or invalid)" : "");
 
 	public bool IsActive => !_disposed;
+    public DisplayRect Viewport { get; private set; }
 
-	public unsafe D3D11PreviewRenderer(nint windowHandle, System.Drawing.Size initialSize, Action<string> log)
+	public unsafe D3D11PreviewRenderer(nint windowHandle, System.Drawing.Size initialSize, Action<string> log, Action? redraw = null)
 	{
+        _lut = new(redraw);
 		_log = log;
 		_targetWidth = Math.Max(1, initialSize.Width);
 		_targetHeight = Math.Max(1, initialSize.Height);
@@ -146,10 +154,13 @@ internal sealed class D3D11PreviewRenderer : IPreviewRenderer, IDisposable
         _presentationWait = new PresentationWait(_swapChain);
 		_device = device ?? throw new InvalidOperationException("D3D11 did not return a device.");
 		_context = immediateContext ?? throw new InvalidOperationException("D3D11 did not return a device context.");
-		using Blob blob = CompileShader(PreviewShaders.Source, "VSMain", "vs_5_0");
-		using Blob blob2 = CompileShader(PreviewShaders.Source, "PSMain", "ps_5_0");
-		_vertexShader = _device.CreateVertexShader(((IntPtr)blob.BufferPointer).ToPointer(), blob.BufferSize);
-		_pixelShader = _device.CreatePixelShader(((IntPtr)blob2.BufferPointer).ToPointer(), blob2.BufferSize);
+        byte[] vs = PreviewShaders.Load("Preview","VSMain");
+        byte[] ps = PreviewShaders.Load("Preview","PSMain");
+        fixed (byte* vertex = vs, pixel = ps)
+        {
+            _vertexShader = _device.CreateVertexShader(vertex,(nuint)vs.Length);
+            _pixelShader = _device.CreatePixelShader(pixel,(nuint)ps.Length);
+        }
 		_pointSampler = _device.CreateSamplerState(new SamplerDescription(Filter.MinMagMipPoint, TextureAddressMode.Clamp, 0f, 1u, ComparisonFunction.Never, 0f));
 		_linearSampler = _device.CreateSamplerState(new SamplerDescription(Filter.MinMagMipLinear, TextureAddressMode.Clamp, 0f, 1u, ComparisonFunction.Never, 0f));
 		_constantsBuffer = _device.CreateBuffer((uint)Marshal.SizeOf<ShaderConstants>(), BindFlags.ConstantBuffer);
@@ -175,12 +186,27 @@ internal sealed class D3D11PreviewRenderer : IPreviewRenderer, IDisposable
 	public void Render(byte[] frame, int sourceWidth, int sourceHeight, int sourceStride, bool sourceBottomUp, System.Drawing.Size targetSize, PreviewRenderSettings settings)
 	{
 		ThrowIfDisposed();
-        _nativeRequested = !settings.DisableProcessing && settings.Scaling.Filter == ScalingFilter.Dlss45;
+        _nativeRequested = !settings.DisableProcessing && settings.Scaling.Filter is
+            ScalingFilter.Dlss45 or ScalingFilter.Dlss5 or ScalingFilter.XeSS or ScalingFilter.Fsr41;
 		_processingMaxHeight = settings.Output.ProcessingMaxHeight;
 		Resize(targetSize);
 		EnsureSourceTexture(sourceWidth, sourceHeight);
 		_context.UpdateSubresource(frame, _sourceTexture, 0u, (uint)sourceStride, (uint)(sourceStride * sourceHeight));
 		ShaderConstants value = CreateConstants(sourceWidth, sourceHeight, sourceBottomUp, settings);
+        if (_lut.LoadIfChanged(settings, _log) is { } lut)
+        {
+            _lutView?.Dispose();
+            _lutTexture?.Dispose();
+            _lutTexture = _device.CreateTexture2D(new Texture2DDescription
+            {
+                Width = (uint)(lut.Size * lut.Size), Height = (uint)lut.Size, MipLevels = 1, ArraySize = 1,
+                Format = Format.R16G16B16A16_Float, SampleDescription = SampleDescription.Default,
+                Usage = ResourceUsage.Default, BindFlags = BindFlags.ShaderResource
+            });
+            _context.UpdateSubresource(lut.Rgba, _lutTexture, 0, (uint)(lut.Size * lut.Size * 8), (uint)(lut.Rgba.Length * 2));
+            _lutView = _device.CreateShaderResourceView(_lutTexture);
+        }
+        value.Picture = PictureConstants.Create(settings, sourceBottomUp, _lut.Size);
 		_context.UpdateSubresource(in value, _constantsBuffer);
 		ID3D11RenderTargetView renderTargetView = _renderTargetView ?? throw new InvalidOperationException("D3D11 render target is not ready.");
 		ID3D11ShaderResourceView shaderResourceView = _sourceView ?? throw new InvalidOperationException("D3D11 source view is not ready.");
@@ -191,13 +217,40 @@ internal sealed class D3D11PreviewRenderer : IPreviewRenderer, IDisposable
 		_context.VSSetShader(_vertexShader);
 		_context.PSSetShader(_pixelShader);
 		_context.PSSetShaderResource(0u, shaderResourceView);
+        _context.PSSetShaderResource(1u, shaderResourceView);
+        _context.PSSetShaderResource(2u, _lutView);
 		_context.PSSetSampler(0u, _pointSampler);
 		_context.PSSetSampler(1u, _linearSampler);
 		_context.PSSetConstantBuffer(0u, _constantsBuffer);
 		_context.Draw(3u, 0u);
 		_context.PSSetShaderResource(0u, null);
+        _context.PSSetShaderResource(1u, null);
+        _context.PSSetShaderResource(2u, null);
+        if (Snapshot is { } sink)
+        {
+            Snapshot = null;
+            try { SaveBackBuffer(sink); }
+            catch (Exception ex) { sink.Fail(ex.Message); }
+        }
 		_swapChain.Present(settings.VSyncEnabled ? 1u : 0u, PresentFlags.None).CheckError();
 	}
+
+    // A flip-discard swap chain only guarantees this image until Present.
+    // Read once on explicit request, never from the user's desktop.
+    private void SaveBackBuffer(IOutputSink sink)
+    {
+        using var back = _swapChain.GetBuffer<ID3D11Texture2D>(0);
+        var desc = back.Description;
+        desc.BindFlags = BindFlags.None;
+        desc.MiscFlags = ResourceOptionFlags.None;
+        desc.Usage = ResourceUsage.Staging;
+        desc.CPUAccessFlags = CpuAccessFlags.Read;
+        using var surface = _device.CreateTexture2D(desc);
+        _context.CopyResource(surface,back);
+        _context.Map(surface,0,MapMode.Read,Vortice.Direct3D11.MapFlags.None,out var mapped).CheckError();
+        try { OutputFrame.SubmitBgra(sink, mapped.DataPointer, (int)mapped.RowPitch, _targetWidth, _targetHeight); }
+        finally { _context.Unmap(surface,0); }
+    }
 
 	public void Dispose()
 	{
@@ -209,6 +262,9 @@ internal sealed class D3D11PreviewRenderer : IPreviewRenderer, IDisposable
 			_renderTargetView?.Dispose();
 			_sourceView?.Dispose();
 			_sourceTexture?.Dispose();
+            _lut.Dispose();
+            _lutView?.Dispose();
+            _lutTexture?.Dispose();
 			_constantsBuffer.Dispose();
 			_linearSampler.Dispose();
 			_pointSampler.Dispose();
@@ -254,13 +310,10 @@ internal sealed class D3D11PreviewRenderer : IPreviewRenderer, IDisposable
 
 	private ShaderConstants CreateConstants(int sourceWidth, int sourceHeight, bool sourceBottomUp, PreviewRenderSettings settings)
 	{
-		OutputSettings outputSettings = CloneOutput(settings.Output);
-		ScalingSettings scalingSettings = CloneScaling(settings.Scaling);
-		if (!scalingSettings.BlackBars && outputSettings.AspectMode == AspectMode.Fit)
-		{
-			outputSettings.AspectMode = AspectMode.Fill;
-		}
+		OutputSettings outputSettings = settings.Output;
+		ScalingSettings scalingSettings = settings.Scaling;
 		DisplayRect displayRect = ViewportCalculator.CalculateViewport(new DisplaySize(_targetWidth, _targetHeight), new DisplaySize(sourceWidth, sourceHeight), outputSettings, scalingSettings);
+        Viewport = new(displayRect.X/_targetWidth,displayRect.Y/_targetHeight,displayRect.Width/_targetWidth,displayRect.Height/_targetHeight);
 		ColorSettings color = settings.Color;
 		double num = color.Hue * Math.PI / 180.0;
 		return new ShaderConstants
@@ -292,49 +345,11 @@ internal sealed class D3D11PreviewRenderer : IPreviewRenderer, IDisposable
 		};
 	}
 
-	private static OutputSettings CloneOutput(OutputSettings source)
-	{
-		return new OutputSettings
-		{
-			ResolutionMode = source.ResolutionMode,
-			CustomWidth = source.CustomWidth,
-			CustomHeight = source.CustomHeight,
-			PreserveAspectRatio = source.PreserveAspectRatio,
-			AspectMode = source.AspectMode
-		};
-	}
-
-	private static ScalingSettings CloneScaling(ScalingSettings source)
-	{
-		return new ScalingSettings
-		{
-			Filter = source.Filter,
-			IntegerScaling = source.IntegerScaling,
-			BlackBars = source.BlackBars,
-			Sharpness = source.Sharpness,
-			Debanding = source.Debanding,
-			UpscaleStrength = source.UpscaleStrength
-		};
-	}
-
 	private void ThrowIfDisposed()
 	{
 		if (_disposed)
 		{
 			throw new ObjectDisposedException("D3D11PreviewRenderer");
 		}
-	}
-
-	private static Blob CompileShader(string source, string entryPoint, string target)
-	{
-		Result result = Compiler.Compile(source, Array.Empty<ShaderMacro>(), null, entryPoint, "MirrorDeckPreview.hlsl", target, ShaderFlags.OptimizationLevel3, EffectFlags.None, out Blob blob, out Blob errorBlob);
-		if (result.Failure)
-		{
-			string text = (((object)errorBlob == null) ? result.Code.ToString() : (Marshal.PtrToStringAnsi(errorBlob.BufferPointer) ?? result.Code.ToString()));
-			errorBlob?.Dispose();
-			throw new InvalidOperationException("D3D shader compile failed for " + entryPoint + ": " + text);
-		}
-		errorBlob?.Dispose();
-		return blob;
 	}
 }

@@ -19,6 +19,7 @@ public sealed class DirectShowVideoDeviceEnumerator : IVideoDeviceEnumerator
 		{
 			cancellationToken.ThrowIfCancellationRequested();
 			return (from device in DsDevice.GetDevicesOfCat(FilterCategory.VideoInputDevice)
+                where !string.Equals(device.Name, "MirrorDeck Camera", StringComparison.OrdinalIgnoreCase)
 				select new VideoDeviceInfo(device.DevicePath ?? device.Name, device.Name)).OrderBy((VideoDeviceInfo device) => device.Name, StringComparer.CurrentCultureIgnoreCase).ToArray();
 		}), cancellationToken);
 	}

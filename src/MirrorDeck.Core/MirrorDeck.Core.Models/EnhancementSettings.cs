@@ -2,6 +2,7 @@ namespace MirrorDeck.Core.Models;
 
 public sealed class EnhancementSettings
 {
+    public EnhancementSettings Copy() => (EnhancementSettings)MemberwiseClone();
 	public bool Enabled { get; set; } = true;
 
 	public bool CleanUpscalingEnabled { get; set; }

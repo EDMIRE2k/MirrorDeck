@@ -14,6 +14,8 @@
 #include <cstring>
 #include <filesystem>
 #include <memory>
+#include <mutex>
+#include <unordered_map>
 #include <stdexcept>
 #include <string>
 
@@ -27,7 +29,9 @@ struct NrOptions {
     int preset, style, workHeight, autoMask, uiCorrection;
     float intensity, localTone, localStructure, skinStructure, colorStrength, paperWhite, transfer;
     int passes;
+    float gain, guard, hue, chroma, gray, retainColor, luma, shadows, highlights, compression, stability;
 };
+static_assert(sizeof(NrOptions) == 96);
 NVSDK_NGX_Result __cdecl NrRatio(NVSDK_NGX_Parameter* p) { p->Set("DLSSNR.ScalingRatio", 1.f); return NVSDK_NGX_Result_Success; }
 namespace {
 thread_local std::string error;
@@ -43,6 +47,12 @@ constexpr auto Common = D3D12_RESOURCE_STATE_COMMON;
 constexpr auto Read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
 constexpr auto Uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
 
+// NGX is initialized per D3D12 device. Multiple independent layer histories
+// share its lifetime; removing one layer must not shut down all the others.
+struct RuntimeUsers { unsigned sr = 0, nr = 0; };
+std::mutex runtimeMutex;
+std::unordered_map<ID3D12Device*, RuntimeUsers> runtimeUsers;
+
 struct Context {
     ComPtr<ID3D12Device> device;
     ComPtr<ID3D12CommandQueue> queue;
@@ -54,7 +64,7 @@ struct Context {
     UINT64 slotDone[2]{};
     unsigned slot = 0, frame = 0, w = 0, h = 0, ow = 0, oh = 0;
     ComPtr<ID3D12RootSignature> root;
-    ComPtr<ID3D12PipelineState> orient, guides, stabilize;
+    ComPtr<ID3D12PipelineState> orient, guides, stabilize, nrTemporal;
     ComPtr<ID3D12DescriptorHeap> heap;
     UINT descriptorSize = 0;
     ComPtr<ID3D12Resource> raw, scratch, input[2], flow, cost, color, motion, depth, bias, output, stableOutput, uploads[2];
@@ -68,6 +78,7 @@ struct Context {
     NVSDK_NGX_Handle* feature = nullptr;
     NVSDK_NGX_Handle* repeatFeatures[3]{};
     ComPtr<ID3D12Resource> repeatOutput;
+    ComPtr<ID3D12Resource> nrHistory[2];
     bool ngxReady = false, outputReadable = false, recording = false;
     LARGE_INTEGER last{}, frequency{};
     std::wstring runtimePath;
@@ -89,8 +100,16 @@ struct Context {
     ~Context() {
         try { Clear(); } catch (...) { }
         if (params) NVSDK_NGX_D3D12_DestroyParameters(params);
-        if (nrReady) MdNrShutdown(device.Get());
-        if (ngxReady) NVSDK_NGX_D3D12_Shutdown1(device.Get());
+        if (device) {
+            std::lock_guard guard(runtimeMutex);
+            auto it = runtimeUsers.find(device.Get());
+            if (it != runtimeUsers.end()) {
+                auto& users = it->second;
+                if (nrReady && --users.nr == 0) MdNrShutdown(device.Get());
+                if (ngxReady && --users.sr == 0) NVSDK_NGX_D3D12_Shutdown1(device.Get());
+                if (!users.sr && !users.nr) runtimeUsers.erase(it);
+            }
+        }
         if (ofModule) FreeLibrary(ofModule);
         if (event) CloseHandle(event);
     }
@@ -150,7 +169,8 @@ struct Context {
         list->SetDescriptorHeaps(1, heaps); list->SetComputeRootSignature(root.Get()); list->SetPipelineState(pipeline);
         list->SetComputeRootDescriptorTable(0, Gpu(descriptors));
         list->SetComputeRootDescriptorTable(1, Gpu(descriptors + 4));
-        list->SetComputeRoot32BitConstants(2, 8, constants, 0);
+        if (neural) list->SetComputeRootDescriptorTable(3, Gpu(56 + slot * 2));
+        list->SetComputeRoot32BitConstants(2, neural && atOutput ? 20 : 8, constants, 0);
         list->Dispatch(((atOutput ? ow : w) + 7) / 8, ((atOutput ? oh : h) + 7) / 8, 1);
     }
     void Register(ID3D12Resource* resource, NvOFGPUBufferHandle& handle) {
@@ -179,6 +199,7 @@ struct Context {
         if (feature) { if (neural) MdNrRelease(feature); else NVSDK_NGX_D3D12_ReleaseFeature(feature); feature = nullptr; }
         for (auto& repeat : repeatFeatures) { if (repeat) MdNrRelease(repeat); repeat = nullptr; }
         repeatOutput.Reset();
+        for (auto& history : nrHistory) history.Reset();
         Unregister(inputHandles[0]); Unregister(inputHandles[1]); Unregister(flowHandle); Unregister(costHandle);
         for (unsigned i = 0; i < 2; i++) {
             if (uploads[i] && mapped[i]) uploads[i]->Unmap(0, nullptr);
@@ -204,30 +225,36 @@ struct Context {
         for (auto& allocator : allocators) Hr(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator)), "Create allocator");
         Hr(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocators[0].Get(), nullptr, IID_PPV_ARGS(&list)), "Create native command list");
         Hr(list->Close(), "Close initial native list");
-        D3D12_DESCRIPTOR_HEAP_DESC hd{}; hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV; hd.NumDescriptors = 40; hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+        D3D12_DESCRIPTOR_HEAP_DESC hd{}; hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV; hd.NumDescriptors = neural ? 60 : 40; hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
         Hr(device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&heap)), "Create native descriptor heap");
         descriptorSize = device->GetDescriptorHandleIncrementSize(hd.Type);
-        D3D12_DESCRIPTOR_RANGE ranges[2]{};
+        D3D12_DESCRIPTOR_RANGE ranges[3]{};
         ranges[0] = { D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 4, 0, 0, 0 };
         ranges[1] = { D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 4, 0, 0, 0 };
-        D3D12_ROOT_PARAMETER roots[3]{};
+        ranges[2] = { D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 2, 4, 0, 0 };
+        D3D12_ROOT_PARAMETER roots[4]{};
         for (int i = 0; i < 2; i++) { roots[i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE; roots[i].DescriptorTable = { 1, &ranges[i] }; }
-        roots[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS; roots[2].Constants = { 0, 0, 8 };
+        roots[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS; roots[2].Constants = { 0, 0, 20 };
+        roots[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE; roots[3].DescriptorTable = { 1, &ranges[2] };
         D3D12_STATIC_SAMPLER_DESC sampler{}; sampler.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
         sampler.AddressU = sampler.AddressV = sampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
         sampler.MaxLOD = D3D12_FLOAT32_MAX; sampler.MaxAnisotropy = 1; sampler.ComparisonFunc = D3D12_COMPARISON_FUNC_ALWAYS;
-        D3D12_ROOT_SIGNATURE_DESC rd{}; rd.NumParameters = 3; rd.pParameters = roots; rd.NumStaticSamplers = 1; rd.pStaticSamplers = &sampler;
+        D3D12_ROOT_SIGNATURE_DESC rd{}; rd.NumParameters = neural ? 4 : 3; rd.pParameters = roots; rd.NumStaticSamplers = 1; rd.pStaticSamplers = &sampler;
         ComPtr<ID3DBlob> blob, errors;
         Hr(D3D12SerializeRootSignature(&rd, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &errors), "Serialize native root signature");
         Hr(device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&root)), "Create native root signature");
-        for (int i = 0; i < 3; i++) {
+        for (int i = 0; i < (neural ? 4 : 3); i++) {
             ComPtr<ID3DBlob> shader;
-            auto file = std::filesystem::path(runtimePath) / (i == 2 ? (neural ? L"NrResolve.hlsl" : L"Stabilize.hlsl") : L"Guides.hlsl");
-            HRESULT result = D3DCompileFromFile(file.c_str(), nullptr, D3D_COMPILE_STANDARD_FILE_INCLUDE, i == 0 ? "Orient" : i == 1 ? "Guides" : "Stabilize", "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &shader, &errors);
+            auto file = std::filesystem::path(runtimePath) / (i == 3 ? L"NrTemporal.hlsl" : i == 2 ? (neural ? L"NrResolve.hlsl" : L"Stabilize.hlsl") : L"Guides.hlsl");
+            const char* entry = i == 0 ? "Orient" : i == 1 ? "Guides" : i == 3 ? "Temporal" : "Stabilize";
+            auto compiled = file;
+            compiled.replace_extension(std::string(entry) + ".cso");
+            HRESULT result = D3DReadFileToBlob(compiled.c_str(), &shader);
+            if (FAILED(result)) result = D3DCompileFromFile(file.c_str(), nullptr, D3D_COMPILE_STANDARD_FILE_INCLUDE, entry, "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &shader, &errors);
             if (FAILED(result) && errors) throw std::runtime_error(static_cast<const char*>(errors->GetBufferPointer()));
             Hr(result, "Compile native motion guide shader");
             D3D12_COMPUTE_PIPELINE_STATE_DESC pd{}; pd.pRootSignature = root.Get(); pd.CS = { shader->GetBufferPointer(), shader->GetBufferSize() };
-            auto& pipeline = i == 0 ? orient : i == 1 ? guides : stabilize;
+            auto& pipeline = i == 0 ? orient : i == 1 ? guides : i == 3 ? nrTemporal : stabilize;
             Hr(device->CreateComputePipelineState(&pd, IID_PPV_ARGS(&pipeline)), "Create guide pipeline");
         }
         ofModule = LoadLibraryExW(L"nvofapi64.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
@@ -237,14 +264,18 @@ struct Context {
         Flow(create(NV_OF_API_VERSION, &of), "Initialize optical flow API");
         const wchar_t* paths[] = { runtimePath.c_str() };
         NVSDK_NGX_FeatureCommonInfo info{}; info.PathListInfo.Path = paths; info.PathListInfo.Length = 1;
-        Ngx(NVSDK_NGX_D3D12_Init_with_ProjectID("0b2a6062-61de-49df-8bd6-69a30d958976", NVSDK_NGX_ENGINE_TYPE_CUSTOM, "MirrorDeck-1.0.34", cache, d, &info), "Initialize NVIDIA NGX");
+        std::lock_guard guard(runtimeMutex);
+        auto& users = runtimeUsers[d];
+        if (users.sr == 0) Ngx(NVSDK_NGX_D3D12_Init_with_ProjectID("0b2a6062-61de-49df-8bd6-69a30d958976", NVSDK_NGX_ENGINE_TYPE_CUSTOM, "MirrorDeck-1.0.34", cache, d, &info), "Initialize NVIDIA NGX");
+        users.sr++;
         ngxReady = true;
         Ngx(NVSDK_NGX_D3D12_GetCapabilityParameters(&params), "Get DLSS capabilities");
         int available = 0; params->Get(NVSDK_NGX_Parameter_SuperSampling_Available, &available);
         Require(available != 0, "DLSS Super Resolution is unavailable on this GPU/driver");
         if (neural) {
             auto nrPath = std::filesystem::path(runtimePath) / L"nvngx_dlssnr.dll";
-            Ngx(MdNrInitialize(nrPath.c_str(), cache, d), "Initialize native Neural Rendering");
+            if (users.nr == 0) Ngx(MdNrInitialize(nrPath.c_str(), cache, d), "Initialize native Neural Rendering");
+            users.nr++;
             nrReady = true;
         }
     }
@@ -278,6 +309,7 @@ struct Context {
         bias = Texture(w, h, DXGI_FORMAT_R8_UNORM, true);
         output = Texture(neural ? w : ow, neural ? h : oh, DXGI_FORMAT_R16G16B16A16_FLOAT, true);
         if (neural && nr.passes > 1) repeatOutput = Texture(w, h, DXGI_FORMAT_R16G16B16A16_FLOAT, true);
+        if (neural) for (auto& history : nrHistory) history = Texture(w, h, DXGI_FORMAT_R16G16B16A16_FLOAT, true);
         stableOutput = Texture(ow, oh, DXGI_FORMAT_R16G16B16A16_FLOAT, true);
         auto rawDesc = raw->GetDesc(); UINT64 bytes = 0;
         device->GetCopyableFootprints(&rawDesc, 0, 1, 0, &footprint, nullptr, nullptr, &bytes);
@@ -296,9 +328,19 @@ struct Context {
             unsigned stabilizeStart = 24 + i * 8;
             Srv(stabilizeStart, neural ? raw.Get() : input[i].Get(), neural ? DXGI_FORMAT_B8G8R8A8_UNORM : DXGI_FORMAT_R8G8B8A8_UNORM);
             Srv(stabilizeStart + 1, neural ? input[i].Get() : input[1 - i].Get(), DXGI_FORMAT_R8G8B8A8_UNORM);
-            Srv(stabilizeStart + 2, output.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
+            Srv(stabilizeStart + 2, neural ? nrHistory[i].Get() : output.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
             Srv(stabilizeStart + 3, bias.Get(), DXGI_FORMAT_R8_UNORM);
             UavView(stabilizeStart + 4, stableOutput.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
+            if (neural) {
+                unsigned temporalStart = 40 + i * 8;
+                Srv(temporalStart, input[i].Get(), DXGI_FORMAT_R8G8B8A8_UNORM);
+                Srv(temporalStart + 1, output.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
+                Srv(temporalStart + 2, motion.Get(), DXGI_FORMAT_R16G16_FLOAT);
+                Srv(temporalStart + 3, nrHistory[1-i].Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
+                UavView(temporalStart + 4, nrHistory[i].Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
+                Srv(56 + i * 2, input[1-i].Get(), DXGI_FORMAT_R8G8B8A8_UNORM);
+                Srv(57 + i * 2, bias.Get(), DXGI_FORMAT_R8_UNORM);
+            }
         }
         Srv(0, raw.Get(), DXGI_FORMAT_B8G8R8A8_UNORM); UavView(4, scratch.Get(), DXGI_FORMAT_R8G8B8A8_UNORM);
         Hr(allocators[0]->Reset(), "Reset initialization allocator"); Hr(list->Reset(allocators[0].Get(), nullptr), "Reset DLSS initialization list");
@@ -335,10 +377,14 @@ struct Context {
         if (neural) status = "DLSS 5 NR + NVIDIA Optical Flow: work=" + std::to_string(w) + "x" + std::to_string(h) + "; source=" + std::to_string(rawW) + "x" + std::to_string(rawH);
         if (neural) status += "; passes=" + std::to_string(nr.passes);
     }
-    ID3D12Resource* Process(const BYTE* pixels, UINT stride, bool bottomUp, UINT width, UINT height, UINT outWidth, UINT outHeight, bool reset, int requestedModel, int motionQuality, float protection) {
+    void Prepare(UINT width, UINT height, UINT outWidth, UINT outHeight, int requestedModel, int motionQuality) {
+        Require(width && height && outWidth && outHeight, "Invalid DLSS dimensions");
         UINT workH = neural ? std::min(height, static_cast<UINT>(std::clamp(nr.workHeight, 240, 2160))) : height;
         UINT workW = neural ? std::max(160u, static_cast<UINT>(std::round(double(width) * workH / height))) : width;
         Configure(workW, workH, outWidth, outHeight, requestedModel, motionQuality, width, height);
+    }
+    ID3D12Resource* Process(const BYTE* pixels, UINT stride, bool bottomUp, UINT width, UINT height, UINT outWidth, UINT outHeight, bool reset, int requestedModel, int motionQuality, float protection, ID3D12Resource* layerInput = nullptr) {
+        Prepare(width, height, outWidth, outHeight, requestedModel, motionQuality);
         protection = std::isfinite(protection) ? std::clamp(protection, 0.f, 1.f) : 1.f;
         // Release held static detail when the live strength changes, without
         // allocating resources or restarting capture / the optical-flow session.
@@ -354,15 +400,21 @@ struct Context {
         Wait(slotDone[slot]);
         Hr(allocators[slot]->Reset(), "Reset native allocator"); Hr(list->Reset(allocators[slot].Get(), nullptr), "Reset native upload list");
         recording = true;
-        for (unsigned y = 0; y < rawH; y++) memcpy(mapped[slot] + SIZE_T(y) * footprint.Footprint.RowPitch, pixels + SIZE_T(y) * stride, SIZE_T(rawW) * 4);
         Barrier(raw.Get(), Common, D3D12_RESOURCE_STATE_COPY_DEST);
-        D3D12_TEXTURE_COPY_LOCATION dst{}; dst.pResource = raw.Get(); dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-        D3D12_TEXTURE_COPY_LOCATION src{}; src.pResource = uploads[slot].Get(); src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT; src.PlacedFootprint = footprint;
-        list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+        if (layerInput) {
+            Barrier(layerInput, Common, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            list->CopyResource(raw.Get(), layerInput);
+            Barrier(layerInput, D3D12_RESOURCE_STATE_COPY_SOURCE, Common);
+        } else {
+            for (unsigned y = 0; y < rawH; y++) memcpy(mapped[slot] + SIZE_T(y) * footprint.Footprint.RowPitch, pixels + SIZE_T(y) * stride, SIZE_T(rawW) * 4);
+            D3D12_TEXTURE_COPY_LOCATION dst{}; dst.pResource = raw.Get(); dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+            D3D12_TEXTURE_COPY_LOCATION src{}; src.pResource = uploads[slot].Get(); src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT; src.PlacedFootprint = footprint;
+            list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+        }
         Barrier(raw.Get(), D3D12_RESOURCE_STATE_COPY_DEST, Read); Barrier(scratch.Get(), Common, Uav);
         // Captured frames are already rasterized, not camera-jittered samples.
         // Resampling them with a changing offset fabricates motion in static UI.
-        float constants[8] = { float(w), float(h), 0, 0, reset ? 1.f : 0.f, bottomUp ? 1.f : 0.f, detailProtection, 0 };
+        float constants[8] = { float(w), float(h), 0, 0, reset ? 1.f : 0.f, bottomUp ? 1.f : 0.f, detailProtection, neural ? 1.f : 0.f };
         Dispatch(orient.Get(), 0, constants);
         Barrier(scratch.Get(), Uav, D3D12_RESOURCE_STATE_COPY_SOURCE);
         Barrier(input[slot].Get(), Common, D3D12_RESOURCE_STATE_COPY_DEST);
@@ -437,15 +489,32 @@ struct Context {
             }
         } else Ngx(NGX_D3D12_EVALUATE_DLSS_EXT(list.Get(), feature, params, &ep), "Evaluate DLSS 4.5");
         Barrier(output.Get(), Uav, Read);
+        if (neural) {
+            // Filter only the neural edit, never the captured frame. Both history
+            // textures stay on the GPU and are ordered on the existing queue.
+            Barrier(nrHistory[1-slot].Get(), Common, Read);
+            Barrier(nrHistory[slot].Get(), Common, Uav);
+            float temporalConstants[8] = { float(w), float(h), 0, 0, reset ? 1.f : 0.f, nr.intensity > 0 ? 1.f : 0.f, nr.stability * nr.guard, 0 };
+            Dispatch(nrTemporal.Get(), 40 + slot * 8, temporalConstants);
+            Barrier(nrHistory[slot].Get(), Uav, Read);
+        }
         Barrier(stableOutput.Get(), outputReadable ? D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE : Common, Uav);
-        float stabilizeConstants[8] = { float(w), float(h), float(ow), float(oh), reset ? 1.f : 0.f, 0, 0, 0 };
+        float stabilizeConstants[20] = { float(w), float(h), float(ow), float(oh), reset ? 1.f : 0.f, 0, 0, 0 };
         if (neural) {
             Barrier(raw.Get(), Common, Read);
             stabilizeConstants[4] = nr.intensity > 0 ? 1.f : 0.f;
             stabilizeConstants[5] = nr.transfer; stabilizeConstants[6] = nr.colorStrength; stabilizeConstants[7] = bottomUp ? 1.f : 0.f;
+            stabilizeConstants[8] = nr.gain; stabilizeConstants[9] = nr.guard;
+            stabilizeConstants[10] = nr.hue; stabilizeConstants[11] = nr.chroma;
+            stabilizeConstants[12] = nr.gray; stabilizeConstants[13] = nr.retainColor;
+            stabilizeConstants[14] = nr.luma; stabilizeConstants[15] = nr.shadows;
+            stabilizeConstants[16] = nr.highlights; stabilizeConstants[17] = nr.compression;
         }
         Dispatch(stabilize.Get(), 24 + slot * 8, stabilizeConstants, true);
-        if (neural) Barrier(raw.Get(), Read, Common);
+        if (neural) {
+            Barrier(raw.Get(), Read, Common);
+            for (auto& history : nrHistory) Barrier(history.Get(), Read, Common);
+        }
         Barrier(output.Get(), Read, Common);
         Barrier(stableOutput.Get(), Uav, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE); outputReadable = true;
         for (auto* r : { input[0].Get(), input[1].Get(), flow.Get(), cost.Get(), color.Get(), motion.Get(), depth.Get(), bias.Get() }) Barrier(r, Read, Common);
@@ -460,6 +529,20 @@ struct Context {
 API void* __cdecl MdDlssCreate(ID3D12Device* device, ID3D12CommandQueue* queue, const wchar_t* runtime, const wchar_t* cache) {
     try { auto context = std::make_unique<Context>(); context->Initialize(device, queue, runtime, cache); return context.release(); }
     catch (const std::exception& ex) { error = ex.what(); return nullptr; }
+}
+API int __cdecl MdPrepareV2(Context* context, UINT w, UINT h, UINT ow, UINT oh, int model, int quality, int preset, int passes, int workHeight) {
+    try {
+        Require(context != nullptr, "Missing DLSS context");
+        if (context->neural) {
+            Require(passes >= 1 && passes <= 4 && preset >= 0 && preset <= 3, "Invalid NR configuration");
+            if (context->feature && (context->nr.preset != preset || context->nr.passes != passes)) context->Clear();
+            context->nr.preset = preset;
+            context->nr.passes = passes;
+            context->nr.workHeight = workHeight;
+        }
+        context->Prepare(w, h, ow, oh, model, quality);
+        return 1;
+    } catch (const std::exception& ex) { error = ex.what(); return 0; }
 }
 API ID3D12Resource* __cdecl MdDlssProcessOptions(Context* context, const BYTE* pixels, UINT stride, int bottomUp, UINT w, UINT h, UINT ow, UINT oh, int reset, int model, int motionQuality, float detailProtection) {
     try { Require(context && pixels && stride >= UINT64(w) * 4, "Invalid DLSS frame"); return context->Process(pixels, stride, bottomUp != 0, w, h, ow, oh, reset != 0, model, motionQuality, detailProtection); }
@@ -476,13 +559,31 @@ API void* __cdecl MdNeuralCreate(ID3D12Device* device, ID3D12CommandQueue* queue
     try { auto context = std::make_unique<Context>(); context->Initialize(device, queue, runtime, cache, true); return context.release(); }
     catch (const std::exception& ex) { error = ex.what(); return nullptr; }
 }
-API ID3D12Resource* __cdecl MdNeuralProcess(Context* context, const BYTE* pixels, UINT stride, int bottomUp, UINT w, UINT h, const NrOptions* options) {
+static ID3D12Resource* ProcessNeural(Context* context, const BYTE* pixels, UINT stride, int bottomUp, UINT w, UINT h, const NrOptions* options, ID3D12Resource* previous) {
     try {
-        Require(context && options && pixels && stride >= UINT64(w) * 4, "Invalid NR frame");
-        bool changed = context->nr.style != options->style || (context->nr.intensity <= 0 && options->intensity > 0);
+        Require(context && options && (previous || (pixels && stride >= UINT64(w) * 4)), "Invalid NR frame");
+        bool changed = context->nr.style != options->style || context->nr.intensity != options->intensity ||
+            context->nr.localTone != options->localTone || context->nr.localStructure != options->localStructure ||
+            context->nr.skinStructure != options->skinStructure || context->nr.autoMask != options->autoMask ||
+            context->nr.uiCorrection != options->uiCorrection;
         Require(options->passes >= 1 && options->passes <= 4, "Invalid NR pass count");
         if (context->nr.preset != options->preset || context->nr.passes != options->passes) context->Clear();
         context->nr = *options;
-        return context->Process(pixels, stride, bottomUp != 0, w, h, w, h, changed, 1, 0, 0);
+        return context->Process(pixels, stride, bottomUp != 0, w, h, w, h, changed, 1, 0, 0, previous);
+    } catch (const std::exception& ex) { error = ex.what(); return nullptr; }
+}
+
+API ID3D12Resource* __cdecl MdNeuralProcessV2(Context* context, const BYTE* pixels, UINT stride, int bottomUp, UINT w, UINT h, const NrOptions* options) {
+    return ProcessNeural(context, pixels, stride, bottomUp, w, h, options, nullptr);
+}
+API ID3D12Resource* __cdecl MdProcessTextureV2(Context* context, ID3D12Resource* previous, UINT ow, UINT oh, int reset, int model, int motionQuality, float detailProtection, const NrOptions* options) {
+    try {
+        Require(context && previous, "Missing layer input");
+        auto desc = previous->GetDesc();
+        Require(desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM &&
+            desc.MipLevels == 1 && desc.SampleDesc.Count == 1 && desc.DepthOrArraySize == 1, "Invalid layer input format");
+        UINT w = static_cast<UINT>(desc.Width), h = desc.Height;
+        if (context->neural) return ProcessNeural(context, nullptr, 0, 0, w, h, options, previous);
+        return context->Process(nullptr, 0, false, w, h, ow, oh, reset != 0, model, motionQuality, detailProtection, previous);
     } catch (const std::exception& ex) { error = ex.what(); return nullptr; }
 }

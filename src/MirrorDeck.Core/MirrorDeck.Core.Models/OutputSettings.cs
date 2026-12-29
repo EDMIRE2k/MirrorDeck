@@ -2,8 +2,17 @@ using System;
 
 namespace MirrorDeck.Core.Models;
 
+public enum CardTransfer { Pq, Hlg, Bt709 }
+
 public sealed class OutputSettings
 {
+    public OutputSettings Copy() => (OutputSettings)MemberwiseClone();
+    public CardTransfer InputTransfer { get; set; }
+    public bool FullRangeP010 { get; set; }
+    public bool HdrEffects { get; set; }
+	public bool HdrCaptureEnabled { get; set; }
+	public bool HdrToneMapToSdr { get; set; }
+	public double HdrPaperWhiteNits { get; set; } = 203;
 	public int ProcessingMaxHeight { get; set; }
 
 	public OutputResolutionMode ResolutionMode { get; set; } = OutputResolutionMode.MatchInput;

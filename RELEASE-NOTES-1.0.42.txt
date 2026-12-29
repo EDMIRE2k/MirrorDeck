@@ -1,0 +1,22 @@
+MirrorDeck 1.0.42 - HDR and experimental AMD upscaling
+
+- Opt-in HDR capture in Display. HDR10 capture cards use raw P010;
+  desktop/window capture uses FP16. No RGB32 conversion on the HDR path.
+- Native HDR10 sink supports VideoInfo2/top-down formats without the legacy
+  Sample Grabber limitation or an extra capture-side presentation clock wait.
+- Linear scRGB FP16 presentation with HDR monitor detection. HDR-to-SDR tone
+  mapping is automatic on SDR displays, with a live manual override and paper white.
+- Optional native AMD FSR 4.1.2 upscaling, gated by the selected AMD adapter
+  and the official runtime provider query. Resolution and sharpness controls.
+  This is experimental capture integration, not game-engine integration.
+- FSR does not add frame generation. Capture has no real geometric depth or
+  camera jitter; motion is estimated on the GPU. AMD hardware testing is pending.
+- In low-latency desktop capture, skip copying stale readbacks only when a
+  newer frame is already ready. No waiting for future frames; buffered mode unchanged.
+- Existing SDR defaults, V-sync, frame buffering, settings, add-ons and presets
+  retained. HDR defaults off; FSR is not selected by default. ReShade not bundled.
+
+Important: HDR and native DLSS/FSR are separate modes in this build. The neural
+filters and SDR image adjustments are bypassed during HDR capture to avoid
+clipping or incorrect colors. HDR screenshots and HLG sources are not supported.
+Read HDR-FSR41.txt before testing. Do not assume a locked frame rate on untested GPUs.

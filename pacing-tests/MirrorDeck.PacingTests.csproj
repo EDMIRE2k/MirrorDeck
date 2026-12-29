@@ -9,10 +9,14 @@
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
   </PropertyGroup>
   <ItemGroup>
+    <Compile Include="../tests/FixtureDesktop.cs" Link="FixtureDesktop.cs" />
+    <Reference Include="DirectShowLib"><HintPath>../lib/DirectShowLib.dll</HintPath></Reference>
+    <Reference Include="Vortice.Direct3D11"><HintPath>../lib/Vortice.Direct3D11.dll</HintPath></Reference>
     <Reference Include="Vortice.Direct3D12"><HintPath>../lib/Vortice.Direct3D12.dll</HintPath></Reference>
     <Reference Include="Vortice.DXGI"><HintPath>../lib/Vortice.DXGI.dll</HintPath></Reference>
     <Reference Include="Vortice.DirectX"><HintPath>../lib/Vortice.DirectX.dll</HintPath></Reference>
     <Reference Include="SharpGen.Runtime"><HintPath>../lib/SharpGen.Runtime.dll</HintPath></Reference>
+    <Reference Include="SharpGen.Runtime.COM"><HintPath>../lib/SharpGen.Runtime.COM.dll</HintPath></Reference>
     <Reference Include="Vortice.Mathematics"><HintPath>../lib/Vortice.Mathematics.dll</HintPath></Reference>
     <ProjectReference Include="../src/MirrorDeck.PreviewHost/MirrorDeck.PreviewHost.csproj" />
     <ProjectReference Include="../src/MirrorDeck.Capture/MirrorDeck.Capture.csproj" />

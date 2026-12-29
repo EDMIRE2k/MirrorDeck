@@ -1,0 +1,15 @@
+MirrorDeck 1.0.37
+
+- Populate the selected device's input format during startup, even when
+  automatic preview startup is turned off. Saved format choices are kept.
+- Select a default source independently of automatic preview startup.
+  A disconnected remembered device never silently selects another source.
+- Show a device-default fallback when the driver cannot enumerate modes.
+- Add a ready/mirroring status next to the renamed Start preview button.
+- Show the update installation folder and check write access before exit.
+- Verify automatic ZIP extraction and in-place application replacement
+  in custom folders and across drives, preserving settings and rollback.
+
+No capture scheduler, frame queue, renderer or neural-filter changes.
+Publish as v1.0.37 with the asset MirrorDeck-1.0.37-win-x64.zip.
+Existing 1.0.36 clients already support extraction and in-place updates.

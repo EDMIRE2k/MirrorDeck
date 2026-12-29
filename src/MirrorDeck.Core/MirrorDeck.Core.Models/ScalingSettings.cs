@@ -2,6 +2,16 @@ namespace MirrorDeck.Core.Models;
 
 public sealed class ScalingSettings
 {
+    public ScalingSettings Copy()
+    {
+        var copy = (ScalingSettings)MemberwiseClone();
+        copy.Neural = Neural?.Copy() ?? new();
+        return copy;
+    }
+    public DlssOutputResolution FsrOutputResolution { get; set; } = DlssOutputResolution.PreviewWindow;
+    public double FsrSharpness { get; set; } = .2;
+    public DlssOutputResolution XeOutputResolution { get; set; } = DlssOutputResolution.PreviewWindow;
+    public double XeSharpness { get; set; } = .1;
     public NeuralRenderingSettings Neural { get; set; } = new();
 	public ScalingFilter Filter { get; set; } = ScalingFilter.Bilinear;
 

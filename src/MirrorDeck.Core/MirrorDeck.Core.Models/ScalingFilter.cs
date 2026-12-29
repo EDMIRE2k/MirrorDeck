@@ -10,5 +10,7 @@ public enum ScalingFilter
 	FsrEasu,
 	AnimeLineArt,
 	Dlss45,
-    Dlss5
+    Dlss5,
+    Fsr41,
+    XeSS
 }

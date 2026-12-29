@@ -40,22 +40,8 @@ internal static class ProcessedFrameRenderer
 		int num = Math.Max(1, outputSize.Height);
 		byte[] pixels = new byte[outputWidth * num * 4];
 		FillOpaqueBlack(pixels);
-		OutputSettings outputSettings = CloneOutput(settings.Output);
-		ScalingSettings scalingSettings = CloneScaling(settings.Scaling);
-		EnhancementSettings enhancement = settings.Enhancement;
-		ColorSettings color = settings.Color;
-		if (settings.DisableProcessing)
-		{
-			scalingSettings.Filter = ScalingFilter.Bilinear;
-			scalingSettings.Sharpness = 0.0;
-			scalingSettings.Debanding = false;
-			enhancement = new EnhancementSettings();
-			color = new ColorSettings();
-		}
-		if (!scalingSettings.BlackBars && outputSettings.AspectMode == AspectMode.Fit)
-		{
-			outputSettings.AspectMode = AspectMode.Fill;
-		}
+		OutputSettings outputSettings = settings.Output;
+		ScalingSettings scalingSettings = settings.Scaling;
 		DisplayRect displayRect = ViewportCalculator.CalculateViewport(new DisplaySize(outputWidth, num), new DisplaySize(sourceWidth, sourceHeight), outputSettings, scalingSettings);
 		int x0 = Math.Clamp((int)Math.Floor(displayRect.X), 0, outputWidth);
 		int num2 = Math.Clamp((int)Math.Floor(displayRect.Y), 0, num);
@@ -66,7 +52,9 @@ internal static class ProcessedFrameRenderer
 			return CreateBitmap(outputWidth, num, pixels);
 		}
 		SourceFrame sourceInfo = new SourceFrame(source, sourceWidth, sourceHeight, sourceStride, sourceBottomUp);
-		ScalingFilter filter = scalingSettings.Filter;
+		ScalingFilter filter = settings.DisableProcessing ? ScalingFilter.Bilinear : scalingSettings.Filter;
+        var color = settings.Color;
+        bool grade = !settings.DisableProcessing && !color.Bypass;
 		double viewportX = displayRect.X;
 		double viewportY = displayRect.Y;
 		double viewportWidth = Math.Max(1.0, displayRect.Width);
@@ -78,7 +66,7 @@ internal static class ProcessedFrameRenderer
 			{
 				double x2 = ((double)i - viewportX + 0.5) / viewportWidth * (double)sourceWidth - 0.5;
 				Sample(sourceInfo, x2, y2, filter, out var r, out var g, out var b);
-				ApplyColor(color, ref r, ref g, ref b);
+				if (grade) ApplyColor(color, ref r, ref g, ref b);
 				int num4 = (y * outputWidth + i) * 4;
 				pixels[num4] = ToByte(b);
 				pixels[num4 + 1] = ToByte(g);
@@ -86,7 +74,7 @@ internal static class ProcessedFrameRenderer
 				pixels[num4 + 3] = byte.MaxValue;
 			}
 		});
-		ApplyPostProcessing(pixels, outputWidth, num, new Rectangle(x0, num2, x1 - x0, num3 - num2), scalingSettings, enhancement);
+		if (!settings.DisableProcessing) ApplyPostProcessing(pixels, outputWidth, num, new Rectangle(x0, num2, x1 - x0, num3 - num2), scalingSettings, settings.Enhancement);
 		return CreateBitmap(outputWidth, num, pixels);
 	}
 
@@ -315,31 +303,6 @@ internal static class ProcessedFrameRenderer
 		{
 			pixels[i] = byte.MaxValue;
 		}
-	}
-
-	private static OutputSettings CloneOutput(OutputSettings source)
-	{
-		return new OutputSettings
-		{
-			ResolutionMode = source.ResolutionMode,
-			CustomWidth = source.CustomWidth,
-			CustomHeight = source.CustomHeight,
-			PreserveAspectRatio = source.PreserveAspectRatio,
-			AspectMode = source.AspectMode
-		};
-	}
-
-	private static ScalingSettings CloneScaling(ScalingSettings source)
-	{
-		return new ScalingSettings
-		{
-			Filter = source.Filter,
-			IntegerScaling = source.IntegerScaling,
-			BlackBars = source.BlackBars,
-			Sharpness = source.Sharpness,
-			Debanding = source.Debanding,
-			UpscaleStrength = source.UpscaleStrength
-		};
 	}
 
 	private static double CubicWeight(double x)

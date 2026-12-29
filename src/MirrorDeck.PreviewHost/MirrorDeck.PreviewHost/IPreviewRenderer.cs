@@ -13,6 +13,8 @@ internal interface IPreviewRenderer : IDisposable
 
 	bool IsActive { get; }
 
+    MirrorDeck.Rendering.Layout.DisplayRect Viewport { get; }
+
 	void Resize(Size size);
 
 	bool WaitForPresentation(CancellationToken cancellationToken);
@@ -20,4 +22,11 @@ internal interface IPreviewRenderer : IDisposable
     bool TryGetDisplayStatistics(out DisplayedFrameStatistics statistics);
 
 	void Render(byte[] frame, int sourceWidth, int sourceHeight, int sourceStride, bool sourceBottomUp, Size targetSize, PreviewRenderSettings settings);
+
+    void RenderCaptured(CapturedFrame frame, Size size, PreviewRenderSettings settings)
+    {
+        if (frame.PixelFormat != CapturePixelFormat.Bgra8)
+            throw new NotSupportedException("HDR capture requires the DirectX 12 renderer.");
+        Render(frame.Pixels, frame.Width, frame.Height, frame.Stride, frame.BottomUp, size, settings);
+    }
 }

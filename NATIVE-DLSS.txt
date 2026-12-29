@@ -1,4 +1,23 @@
-MirrorDeck 1.0.36 - native Neural Rendering / updates
+MirrorDeck 1.0.39 - native Neural Rendering / updates
+
+1.0.39 GHOSTING CORRECTION
+The NR stabilizer now uses previous-source RGB and optical-flow confidence
+in addition to brightness. Equal-brightness surfaces no longer automatically
+accept each other's enhancement history. Mixed-motion boundaries reject
+history, with shorter retention and tighter clipping on moving surfaces.
+This corrects overly permissive history acceptance introduced in 1.0.38.
+Static smoothing is unchanged; moving regions trade some smoothing for
+responsiveness. No extra frame queue, texture, or processing pass is added.
+See RELEASE-NOTES-1.0.39.txt for verification and remaining limitations.
+
+1.0.38 MOTION STABILITY
+NR now antialiases its reduced working input and stabilizes the neural
+edit with motion-compensated, neighborhood-clipped history. Reprojection
+confidence rejects source changes; current full-size source detail remains
+live. Two working-size FP16 textures and a compute pass add GPU work, not
+another queued capture frame. Neural setting changes reset the history.
+SR shaders and the capture/presentation scheduler remain unchanged.
+See RELEASE-NOTES-1.0.38.txt for measured results and limitations.
 
 1.0.36 CHANGES
 Removed ReShade installation controls and startup installation prompts.

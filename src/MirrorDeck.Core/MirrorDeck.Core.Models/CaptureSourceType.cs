@@ -4,5 +4,6 @@ public enum CaptureSourceType
 {
 	VideoDevices,
 	Desktop,
-	Window
+	Window,
+    Remote
 }

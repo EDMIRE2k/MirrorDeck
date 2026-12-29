@@ -1,0 +1,41 @@
+MirrorDeck 1.1.0 | Studio and capture update
+
+- New Windows settings window: acrylic on supported desktops, light and
+  dark modes, tint and accent controls, reduced motion, animated selection
+  and page transitions. Four interface sizes. Ctrl+K searches settings.
+- Quick picture panel: Home or the sliders icon adjusts the active look,
+  mix, filter or HDR paper white. Drag the split divider or pan a zoomed
+  image. The new in-memory link replaces file polling for paired windows.
+- Choose your opening page and processing adapter. See source and submitted
+  frame rates over time, presentation wait and GPU queue timing. Spatial
+  preview during neural model startup. Optional OBS compatibility mode.
+- Capture and media share the preview and its controls. The new Remote
+  source filters windows of compatible running remote-play clients.
+  Set a live capture limit: 30, 60 (default), 120 fps or Native.
+  Direct GPU transfer for compatible desktop, window and media sources
+  with automatic fallback and a live compatibility switch.
+- HDR: PQ, HLG and BT.709 P010, full or video range. Optional picture
+  processing over the original HDR base with protected highlights.
+- Media queue for local images, videos, playlists and compatible direct
+  HTTP(S) streams. Playback speed, resume, tracks and timed subtitles.
+- Color wheels, a draggable tone curve, .cube LUTs, comparison, framing,
+  masks, independent effect layers and a connected graph editor. Draw a protection region
+  in the preview. Try, share and undo picture-only .mdlook files.
+- Optional XeSS-SR and additional neural rendering protection controls.
+  Motion smoothing uses MirrorDeck's estimator and is off by default.
+- Record SDR output or buffer a replay with optional monitored audio
+  or application sound. Preview timer with controls. Optional per-user
+  x64 DirectShow camera output. HDR previews save a tone-mapped SDR
+  copy without altering the HDR display.
+- Export local files with per-job processing, size, trim and track selection,
+  pause/resume, retry, MP4, MKV or still PNG export. Mark trim points from
+  playback, duplicate jobs or save an unfinished queue to a .mdqueue file.
+- Portable folders can receive dropped files without running elevated.
+  Settings, profiles, add-ons, LUTs and local progress survive updates.
+- Optional fullscreen feedback for shortcuts, changing looks and screenshots.
+  Refreshed Window and Remote lists preserve the selected client's identity.
+
+This is not a new vendor certification. Capture frames do not provide
+engine depth, motion or camera data. Models, encoders, capture formats,
+HDR displays and Windows codecs depend on hardware and drivers. Read
+STUDIO-GUIDE.md for controls, opt-in behavior and limitations.

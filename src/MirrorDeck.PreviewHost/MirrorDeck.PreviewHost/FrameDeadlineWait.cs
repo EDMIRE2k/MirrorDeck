@@ -9,6 +9,7 @@ namespace MirrorDeck.PreviewHost;
 internal sealed class FrameDeadlineWait : IDisposable
 {
     private readonly EventWaitHandle? _timer;
+    private WaitHandle[]? _waitSet;
     public FrameDeadlineWait()
     {
         nint handle = CreateWaitableTimerExW(0, null, 2, 0x1F0003);
@@ -22,10 +23,11 @@ internal sealed class FrameDeadlineWait : IDisposable
         cancellation.ThrowIfCancellationRequested();
         ticks = Math.Clamp(ticks, 1, Stopwatch.Frequency / 10);
         long due = -Math.Max(1, (long)Math.Ceiling(ticks * 10000000.0 / Stopwatch.Frequency));
-        if (_timer != null && SetWaitableTimer(_timer.SafeWaitHandle, ref due, 0, 0, 0, false))
-            WaitHandle.WaitAny(new[] { cancellation.WaitHandle, changed, _timer });
-        else
-            WaitHandle.WaitAny(new[] { cancellation.WaitHandle, changed }, Math.Max(1, (int)Math.Ceiling(ticks * 1000.0 / Stopwatch.Frequency)));
+        bool armed = _timer != null && SetWaitableTimer(_timer.SafeWaitHandle, ref due, 0, 0, 0, false);
+        var cancel = cancellation.WaitHandle;
+        if (_waitSet == null || _waitSet[0] != cancel || _waitSet[1] != changed || _waitSet.Length != (armed ? 3 : 2))
+            _waitSet = armed ? [cancel, changed, _timer!] : [cancel, changed];
+        WaitHandle.WaitAny(_waitSet, armed ? Timeout.Infinite : Math.Max(1, (int)Math.Ceiling(ticks * 1000.0 / Stopwatch.Frequency)));
         cancellation.ThrowIfCancellationRequested();
     }
     public void Dispose() => _timer?.Dispose();

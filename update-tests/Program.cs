@@ -50,7 +50,7 @@ string MakeZip(string name, params (string path, string value)[] additions)
         ("MirrorDeck.App.exe", "new exe"), ("MirrorDeck.App.dll", "new dll"), ("MirrorDeck.App.runtimeconfig.json", "{}"),
         ("MirrorDeck.Core.dll", "new core"), ("PreviewHost/MirrorDeck.PreviewHost.exe", "new preview"),
         ("MirrorDeck.portable", ""), ("MirrorDeck.settings.json", "default"), ("PreviewHost/ReShade.ini", "default"),
-        ("PreviewHost/sample.addon64", "new addon"), ("configs/mine.json", "default") }.Concat(additions))
+        ("PreviewHost/sample.addon64", "new addon"), ("configs/mine.json", "default"), ("media-progress.json","empty"), ("media-queue.json","empty"), ("luts/look.cube","new"), ("PreviewHost/dlss5-feed.cfg","default"), ("settings.json","empty") }.Concat(additions))
     { using var writer = new StreamWriter(archive.CreateEntry("MirrorDeck/" + entry.Item1).Open()); writer.Write(entry.Item2); }
     return path;
 }
@@ -67,13 +67,17 @@ foreach (var entry in new[] { ("../outside", "x"), ("MIRRORDECK.APP.EXE", "x") }
 foreach (bool portable in new[] { false, true })
 {
     string app = Path.Combine(root, portable ? "portable-app" : "installed-app");
-    foreach (string name in new[] { "MirrorDeck.App.exe", "MirrorDeck.Core.dll", "MirrorDeck.settings.json", "PreviewHost/ReShade.ini", "PreviewHost/sample.addon64", "PreviewHost/dxgi.dll", "configs/mine.json", "private.txt" })
+    foreach (string name in new[] { "MirrorDeck.App.exe", "MirrorDeck.Core.dll", "MirrorDeck.settings.json", "PreviewHost/ReShade.ini", "PreviewHost/sample.addon64", "PreviewHost/dxgi.dll", "configs/mine.json", "private.txt", "media-progress.json", "media-queue.json", "luts/look.cube", "PreviewHost/dlss5-feed.cfg", "settings.json" })
     { string path = Path.Combine(app, name); Directory.CreateDirectory(Path.GetDirectoryName(path)!); File.WriteAllText(path, "original"); }
     if (portable) File.WriteAllText(Path.Combine(app, "MirrorDeck.portable"), "");
+    UpdatePackage.CheckInstallAccess(app + Path.DirectorySeparatorChar);
+    Check(!Directory.EnumerateFiles(app, ".MirrorDeck-update-check-*").Any() && !Directory.EnumerateFiles(root, ".MirrorDeck-update-check-*").Any(), "install-access preflight leaves no probe files");
     string backup = UpdatePackage.Install(payload, app);
+    Check(!Directory.Exists(Path.Combine(app, "MirrorDeck")) && File.Exists(Path.Combine(app, "PreviewHost", "MirrorDeck.PreviewHost.exe")), "ZIP wrapper is removed and preview files replace the current installation directly");
     Check(File.ReadAllText(Path.Combine(app, "MirrorDeck.App.exe")) == "new exe", "owned application updated");
+    Check(!Directory.Exists(Path.Combine(app, "PreviewHost", "FidelityFX")), "new package does not install frame-generation runtime");
     Check(File.ReadAllText(Path.Combine(backup, "MirrorDeck.App.exe")) == "original", "rollback preserves original executable");
-    foreach (string name in new[] { "MirrorDeck.settings.json", "PreviewHost/ReShade.ini", "PreviewHost/sample.addon64", "PreviewHost/dxgi.dll", "configs/mine.json", "private.txt" })
+    foreach (string name in new[] { "MirrorDeck.settings.json", "PreviewHost/ReShade.ini", "PreviewHost/sample.addon64", "PreviewHost/dxgi.dll", "configs/mine.json", "private.txt", "media-progress.json", "media-queue.json", "luts/look.cube", "PreviewHost/dlss5-feed.cfg", "settings.json" })
         Check(File.ReadAllText(Path.Combine(app, name)) == "original", "retained " + name);
     Check(File.Exists(Path.Combine(app, "MirrorDeck.portable")) == portable, "storage mode retained");
 }
@@ -83,6 +87,48 @@ foreach (var screen in new[] { (1366, 768), (1920, 1080), (3840, 2160) })
 {
     var size = PreviewWindowSizing.Fit(3840, 2160, screen.Item1, screen.Item2, true);
     Check(size.Width <= 1280 && size.Height <= 720 && size.Width < screen.Item1 && size.Height < screen.Item2, "launch fits monitor " + screen);
+}
+int packageOption = Array.IndexOf(args, "--package");
+if (packageOption >= 0)
+{
+    string archive = Path.GetFullPath(args[packageOption + 1]);
+    string name = Path.GetFileName(archive);
+    string tag = "v" + name["MirrorDeck-".Length..^"-win-x64.zip".Length];
+    string sha = File.ReadAllText(archive + ".sha256").Split(' ')[0];
+    var asset = new { name, size = new FileInfo(archive).Length, digest = "sha256:" + sha,
+        browser_download_url = $"{GitHubUpdates.Repository}/releases/download/{tag}/{name}" };
+    var candidate = GitHubUpdates.ParseRelease(JsonSerializer.Serialize(new
+        { draft = false, prerelease = false, tag_name = tag, name = "MirrorDeck", body = "", assets = new[] { asset } }));
+    Check(candidate.Version > GitHubUpdates.ParseVersion("1.0.42"), "the real asset matches the updater's name, size and version rules");
+    string extracted = Path.Combine(root, "release");
+    UpdatePackage.ExtractVerified(archive, candidate.Sha256, candidate.Version, extracted);
+    string app = Path.Combine(root, "previous portable");
+    string[] personal = { "MirrorDeck.portable", "MirrorDeck.settings.json", "preview-render-settings.json",
+        "configs/Custom.json", "media-progress.json", "media-queue.json", "luts/custom.cube", "PreviewHost/dlss5-feed.cfg",
+        "PreviewHost/dxgi.dll", "PreviewHost/ReShade.ini", "PreviewHost/ReShadePreset.ini", "PreviewHost/renodx-dlss5.addon64" };
+    string[] critical = { "MirrorDeck.App.exe", "MirrorDeck.Core.dll", "MirrorDeck.Updater.exe", "MirrorDeck.Camera.dll",
+        "PreviewHost/MirrorDeck.PreviewHost.exe", "PreviewHost/MirrorDeck.NativeDlss.dll", "PreviewHost/MirrorDeck.NativeFsr.dll",
+        "PreviewHost/MirrorDeck.HdrCapture.dll", "PreviewHost/MirrorDeck.AppAudio.dll", "PreviewHost/libxess.dll",
+        "PreviewHost/MediaTools/ffmpeg.exe", "PreviewHost/MediaTools/ffprobe.exe" };
+    foreach (string path in personal.Concat(critical.Take(3)))
+    {
+        string file = Path.Combine(app, path);
+        Directory.CreateDirectory(Path.GetDirectoryName(file)!);
+        File.WriteAllText(file, "1.0.42 fixture: " + path);
+    }
+    Check(File.ReadAllText(Path.Combine(extracted, "MirrorDeck.settings.json")).Trim() == "{}", "clean release contains only model defaults");
+    foreach (string path in new[] { "media-progress.json", "media-queue.json", "preview-render-settings.json", "PreviewHost/dxgi.dll" })
+        Check(!File.Exists(Path.Combine(extracted, path)), "clean release excludes " + path);
+    UpdatePackage.CheckInstallAccess(app);
+    string rollback = UpdatePackage.Install(extracted, app);
+    foreach (string path in critical)
+        Check(Hash(Path.Combine(extracted, path)) == Hash(Path.Combine(app, path)), "release installed " + path);
+    foreach (string path in personal)
+        Check(File.ReadAllText(Path.Combine(app, path)) == "1.0.42 fixture: " + path, "upgrade preserved " + path);
+    Check(File.ReadAllText(Path.Combine(rollback, critical[0])) == "1.0.42 fixture: " + critical[0] &&
+        !File.Exists(Path.Combine(rollback, "MirrorDeck.Camera.dll")), "previous build is intact and separate");
+    Check(Directory.EnumerateFiles(extracted, "*", SearchOption.AllDirectories)
+        .All(file => File.Exists(Path.Combine(app, Path.GetRelativePath(extracted, file)))), "no missing payload files");
 }
 if (args.Contains("--live"))
 {

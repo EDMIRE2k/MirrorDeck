@@ -31,8 +31,8 @@ public static class ViewportCalculator
 		DisplaySize displaySize = ResolveOutputSize(input, output);
 		double num = displaySize.Width / displaySize.Height;
 		double num2 = container.Width / container.Height;
-		AspectMode aspectMode = output.AspectMode;
-		bool flag = ((aspectMode == AspectMode.Fill || aspectMode == AspectMode.Crop) ? true : false);
+		AspectMode aspectMode = !scaling.BlackBars && output.AspectMode == AspectMode.Fit ? AspectMode.Fill : output.AspectMode;
+		bool flag = aspectMode is AspectMode.Fill or AspectMode.Crop;
 		double num3 = (flag ? Math.Max(container.Width / displaySize.Width, container.Height / displaySize.Height) : Math.Min(container.Width / displaySize.Width, container.Height / displaySize.Height));
 		if (scaling.IntegerScaling)
 		{

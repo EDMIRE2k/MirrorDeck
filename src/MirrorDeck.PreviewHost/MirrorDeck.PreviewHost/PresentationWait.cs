@@ -8,6 +8,7 @@ namespace MirrorDeck.PreviewHost;
 internal sealed class PresentationWait : IDisposable
 {
     private readonly EventWaitHandle? _ready;
+    private WaitHandle[]? _waitSet;
     public PresentationWait(IDXGISwapChain swapChain)
     {
         using var chain = swapChain.QueryInterfaceOrNull<IDXGISwapChain2>();
@@ -25,7 +26,9 @@ internal sealed class PresentationWait : IDisposable
     {
         token.ThrowIfCancellationRequested();
         if (_ready == null) return true;
-        int result = WaitHandle.WaitAny(new WaitHandle[] { token.WaitHandle, _ready }, 100);
+        var cancel = token.WaitHandle;
+        if (_waitSet == null || _waitSet[0] != cancel) _waitSet = [cancel, _ready];
+        int result = WaitHandle.WaitAny(_waitSet, 100);
         token.ThrowIfCancellationRequested();
         return result == 1;
     }

@@ -1,0 +1,71 @@
+MirrorDeck 1.0.41 - Scope, source review and test notes
+
+REFERENCE REVIEW
+Reviewed NitLink's published source at commit
+19c011c235cb3457bfa54c789516205c3e6e9fc0:
+https://github.com/nitlink-dev/nitlink
+In particular: src/audio/audio_router.cpp, src/ui/theme.h, capture/HDR
+documentation and the source-aware presentation description in its README.
+Useful lessons were explicit audio routing/stream state, trustworthy
+performance labels, and treating capture format, source HDR and output HDR
+as different concepts. MirrorDeck's layout, C#/NAudio audio implementation
+and existing DX12 scheduler were developed independently. No NitLink code,
+assets, WebView panel, vendor protocol or theme was copied into this build.
+The local reference checkout is not part of the source or portable release.
+
+REMOVAL / PERFORMANCE
+The D3D12 and D3D11 preview renderers are restored to the backed-up 1.0.39
+implementations, before frame generation. Native frame-generation exports
+and the AMD interpolation dependency are absent from the new portable.
+Older settings containing FsrFrameGenerationEnabled are ignored and drop
+out of the JSON on the next save. An in-place update may leave an unused
+FidelityFX directory from 1.0.40; it is not loaded by this build.
+Audio level/status polling reuses the existing 500 ms settings-window
+timer. There is no added GPU readback, video-frame analysis or per-video-
+frame UI work. Real hardware and driver scheduling still affect pacing;
+no build can guarantee flawless timing on every system.
+
+AUDIO REPORTS
+The report selecting Microphone (NVIDIA Broadcast) does not select the
+capture card's HDMI audio. Existing explicit selections are preserved;
+Match source can replace one with an unambiguous card-associated input.
+Matching uses conservative device-name hints, not a guaranteed hardware
+container association. Ambiguity is left for manual selection.
+
+DirectShow-only audio devices are listed with a DirectShow suffix. They
+negotiate PCM through a separate audio graph and share the WASAPI playback
+path, volume, mute, resampling and signal display. A failed start releases
+partial resources. No audio stream is recorded to disk or transmitted.
+
+Limitations: the exact AVerMedia Live Gamer 4K driver was not available for
+testing. Cards exposing audio exclusively as a pin on their already-open
+video filter, rather than an AudioInputDevice-category filter or WASAPI
+endpoint, may need a future shared-graph backend. Compressed Dolby/DTS
+bitstreams are not decoded; use console PCM/stereo for compatibility.
+Changing the Windows default output takes effect on the next audio start;
+automatic endpoint migration/recovery is not implemented here. The meter
+reports input signal, not proof that the speakers are audible. Test output
+tests playback separately and is intentionally quiet. Negative delay drops
+initial audio; it cannot retrieve future samples or guarantee A/V sync.
+Multichannel mapping assumes standard Windows channel order; arbitrary
+multi-bus interface channels may require routing in the device utility.
+
+HDR AND AMD UPSCALING
+Selecting P010 alone is not HDR support. True HDR requires preserved 10-bit
+capture, source transfer/color metadata, HDR-aware filtering and compatible
+DXGI output/color-space negotiation. This release remains SDR / 8-bit.
+FSR 4.1 needs a supported AMD GPU and proper temporal inputs; capture has
+no engine motion vectors, depth or jitter. It is a separate integration,
+not the existing FSR 1 EASU filter renamed. These remain future work and
+require the relevant capture card, console and display/GPU for validation.
+References:
+https://gpuopen.com/manuals/fsr_sdk/techniques/super-resolution-ml/
+https://learn.microsoft.com/en-us/windows/win32/directshow/audio-capture
+
+VALIDATION
+Regression coverage includes conservative audio selection, missing-device
+handling, DirectShow backend selection, channel conversion including center
+dialogue, failed-start cleanup, settings bindings and responsive layouts.
+Synthetic DX12 preview tests cover source pacing, live scalers, fullscreen,
+resizing and shutdown. Tests do not certify the reported AVerMedia card or
+all audio interfaces. Use Advanced > Copy setup summary with future reports.

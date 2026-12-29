@@ -16,19 +16,26 @@ internal sealed class CapturedFrame : IDisposable
     public bool BottomUp { get; }
     public long ArrivalTicks { get; }
     public long SourceTicks { get; }
+    public MirrorDeck.Core.Models.CapturePixelFormat PixelFormat { get; }
+    public GpuCaptureBridge.Slot? Gpu { get; }
     private bool _disposed;
 
-    public CapturedFrame(byte[] pixels, int width, int height, int stride, bool bottomUp, long arrival, long source)
+    public CapturedFrame(byte[] pixels, int width, int height, int stride, bool bottomUp, long arrival, long source,
+        MirrorDeck.Core.Models.CapturePixelFormat pixelFormat = MirrorDeck.Core.Models.CapturePixelFormat.Bgra8,
+        GpuCaptureBridge.Slot? gpu = null)
     {
         Pixels = pixels; Width = width; Height = height; Stride = stride;
         BottomUp = bottomUp; ArrivalTicks = arrival; SourceTicks = source;
+        PixelFormat = pixelFormat;
+        Gpu = gpu;
     }
 
     public void Dispose()
     {
         if (_disposed) return;
         _disposed = true;
-        ArrayPool<byte>.Shared.Return(Pixels);
+        if (Gpu != null) Gpu.Release();
+        else ArrayPool<byte>.Shared.Return(Pixels);
     }
 }
 
@@ -96,6 +103,39 @@ internal sealed class CaptureFrameQueue : IDisposable
     public void Dispose() { while (_frames.Count > 0) _frames.Dequeue().Dispose(); }
 }
 
+// Allow a second outstanding present only after the display wait has actually
+// cost us multiple input frames. Keep that decision until the surface changes:
+// a successful recovery is not evidence that the bottleneck went away.
+internal sealed class PresentationPressure
+{
+    private long _dropped;
+    private int _samples, _misses, _monitor;
+    private System.Drawing.Size _size;
+    private bool _relaxed;
+
+    public bool Observe(int monitor, System.Drawing.Size size, bool eligible, long dropped, long waited, double sourceFps)
+    {
+        if (!eligible || _size != size || _monitor != monitor || dropped < _dropped)
+        {
+            _relaxed = false;
+            _samples = _misses = 0;
+            _dropped = dropped;
+            _size = size;
+            _monitor = monitor;
+            return false;
+        }
+        if (!_relaxed)
+        {
+            if (dropped > _dropped && waited >= Stopwatch.Frequency * .35 / Math.Clamp(sourceFps, 10, 240))
+                _misses++;
+            if (_misses >= 2) _relaxed = true;
+            if (++_samples >= 24) _samples = _misses = 0;
+        }
+        _dropped = dropped;
+        return _relaxed;
+    }
+}
+
 internal sealed class FramePacingMetrics
 {
     private readonly object _sync = new();
@@ -106,7 +146,15 @@ internal sealed class FramePacingMetrics
     private readonly List<double> _displaySteps = new();
     private DisplayedFrameStatistics? _lastDisplay;
     private long _lastArrival, _lastSubmit;
+    private long _presentationTicks;
+    private int _presentationCount;
     private int _captured, _submitted, _repeated;
+    private readonly List<double> _gpu = new(20);
+
+    public void Gpu(double elapsedMs)
+    {
+        lock (_sync) Add(_gpu,elapsedMs);
+    }
 
     public void Capture(long now)
     {
@@ -129,17 +177,34 @@ internal sealed class FramePacingMetrics
         }
     }
 
-    public (string Text, double Fps) Snapshot(double seconds)
+    public void PresentWait(long ticks)
     {
         lock (_sync)
         {
+            _presentationTicks += ticks;
+            _presentationCount++;
+        }
+    }
+
+    public (string Text, double Fps, double CaptureRate, double Age, double Submit, double IntervalP95, double Queue, double Wait) Snapshot(double seconds)
+    {
+        lock (_sync)
+        {
+            var captureRate = _captured / seconds;
+            double age = _ages.Count == 0 ? 0 : _ages.Average();
+            double submit = _work.Count == 0 ? 0 : _work.Average();
+            double wait = Milliseconds(_presentationTicks) / Math.Max(1, _presentationCount);
+            _presentationCount = 0;
+            _presentationTicks = 0;
+            double queue = _gpu.Count == 0 ? 0 : _gpu.Average();
+            _gpu.Clear();
             string text = $"capture={_captured / seconds:0.00}fps, submitted={_submitted / seconds:0.00}fps, redraws={_repeated}, "
-                + $"arrivalMs[{Summarize(_arrivals)}], submitIntervalMs[{Summarize(_submits)}], "
+                + $"arrivalMs[{Summarize(_arrivals)}], submitIntervalMs[{Summarize(_submits, out double p95)}], "
                 + $"frameAgeMs[{Summarize(_ages)}], renderAndPresentCpuMs[{Summarize(_work)}], "
-                + $"displayRefreshSteps[{Summarize(_displaySteps)}]";
+                + $"presentationWaitMs={wait:0.00}, displayRefreshSteps[{Summarize(_displaySteps)}]";
             double fps = (_submitted - _repeated) / seconds;
             _captured = _submitted = _repeated = 0;
-            return (text, fps);
+            return (text, fps, captureRate, age, submit, p95, queue, wait);
         }
     }
 
@@ -154,11 +219,16 @@ internal sealed class FramePacingMetrics
         }
     }
 
-    private static string Summarize(List<double> values)
+    private static string Summarize(List<double> values) => Summarize(values, out _);
+
+    private static string Summarize(List<double> values, out double p95)
     {
+        p95 = 0;
         if (values.Count == 0) return "n/a";
         values.Sort();
-        string text = $"p50={values[values.Count / 2]:0.00},p95={values[(int)((values.Count - 1) * .95)]:0.00},max={values[^1]:0.00}";
+        // Nearest rank for both percentiles, including sparse DXGI observations.
+        p95 = values[(values.Count * 95 - 1) / 100];
+        string text = $"p50={values[(values.Count - 1) / 2]:0.00},p95={p95:0.00},max={values[^1]:0.00}";
         values.Clear(); return text;
     }
     private static void Add(List<double> samples, double value) { if (samples.Count < 2048) samples.Add(value); }

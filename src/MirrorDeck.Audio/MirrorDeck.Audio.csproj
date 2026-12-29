@@ -19,5 +19,8 @@
     <Reference Include="NAudio.Core">
       <HintPath>..\..\lib\NAudio.Core.dll</HintPath>
     </Reference>
+    <Reference Include="DirectShowLib">
+      <HintPath>..\..\lib\DirectShowLib.dll</HintPath>
+    </Reference>
   </ItemGroup>
 </Project>

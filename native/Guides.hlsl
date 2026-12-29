@@ -21,6 +21,23 @@ void Orient(uint3 id : SV_DispatchThreadID)
     if (any(id.xy >= (uint2)shape.xy)) return;
     float2 uv = (id.xy + 0.5) / shape.xy;
     if (control.y > 0.5) uv.y = 1.0 - uv.y;
+    if (control.w > .5)
+    {
+        uint width, height;
+        currentImage.GetDimensions(width, height);
+        float2 ratio = float2(width, height) / shape.xy;
+        if (max(ratio.x, ratio.y) > 1.01)
+        {
+            // Low-pass the working copy before neural rendering and optical
+            // flow. The final resolve still uses the untouched full-size input.
+            int taps = max(ratio.x, ratio.y) > 2 ? 4 : 2;
+            float3 sum = 0;
+            for (int y = 0; y < taps; y++) for (int x = 0; x < taps; x++)
+                sum += currentImage.SampleLevel(linearClamp, uv + ((float2(x, y) + .5) / taps - .5) / shape.xy, 0).rgb;
+            colorOut[id.xy] = float4(sum / (taps * taps), 1);
+            return;
+        }
+    }
     colorOut[id.xy] = float4(currentImage.SampleLevel(linearClamp, uv, 0).rgb, 1);
 }
 
@@ -63,7 +80,10 @@ void Guides(uint3 id : SV_DispatchThreadID)
                       top * bottom > 0 ? min(abs(top), abs(bottom)) : 0);
     rejection = max(rejection, control.z * smoothstep(0.025, 0.08, ridge));
     if (control.x > 0.5 || any(prevUv < 0) || any(prevUv > 1)) rejection = 1;
-    motionOut[id.xy] = rejection >= 0.95 ? float2(0, 0) : motion;
+    // NR has no current-color bias input. Zeroing individual unreliable vectors
+    // would tell it moving blocks are stationary; retain motion there and let
+    // the NR resolve validate reprojected history against the captured input.
+    motionOut[id.xy] = control.x > .5 || (control.w < .5 && rejection >= .95) ? float2(0, 0) : motion;
     depthOut[id.xy] = 0.5;
     biasOut[id.xy] = rejection;
     colorOut[id.xy] = float4(color, 1);

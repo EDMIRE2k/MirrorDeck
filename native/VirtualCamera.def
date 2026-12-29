@@ -1,0 +1,4 @@
+LIBRARY "MirrorDeck.Camera.dll"
+EXPORTS
+    DllGetClassObject PRIVATE
+    DllCanUnloadNow PRIVATE

@@ -2,9 +2,9 @@
 // See Vendor/FSR-LICENSE.txt and THIRD-PARTY-UPSCALERS.txt.
 #define A_GPU 1
 #define A_HLSL 1
-// FFX_A_IMPLEMENTATION
+#include "Vendor/ffx_a.h"
 #define FSR_EASU_F 1
-// FFX_FSR_IMPLEMENTATION
+#include "Vendor/ffx_fsr1.h"
 
 float4 FsrEasuRF(float2 p) { return sourceTex.GatherRed(pointSampler, p); }
 float4 FsrEasuGF(float2 p) { return sourceTex.GatherGreen(pointSampler, p); }

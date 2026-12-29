@@ -253,16 +253,21 @@ internal static class NativeDlssTests
         var device = Field<ID3D12Device2>("_device");
         var queue = Field<ID3D12CommandQueue>("_commandQueue");
         var swap = Field<IDXGISwapChain3>("_swapChain");
-        using var texture = swap.GetBuffer<ID3D12Resource>(1 - swap.CurrentBackBufferIndex);
+        using var texture = swap.GetBuffer<ID3D12Resource>(renderer.PresentedBuffer);
+        return ReadTexture(device, queue, texture, ResourceStates.Common);
+    }
+
+    internal static unsafe Bitmap ReadTexture(ID3D12Device2 device, ID3D12CommandQueue queue, ID3D12Resource texture, ResourceStates state)
+    {
         int width = (int)texture.Description.Width, height = (int)texture.Description.Height;
         uint pitch = ((uint)width * 4 + 255) & ~255u;
         using var readback = device.CreateCommittedResource(HeapType.Readback, ResourceDescription.Buffer((ulong)pitch * (uint)height), ResourceStates.CopyDest);
         using var allocator = device.CreateCommandAllocator(CommandListType.Direct);
         using var list = device.CreateCommandList<ID3D12GraphicsCommandList>(CommandListType.Direct, allocator);
         var footprint = new PlacedSubresourceFootPrint { Footprint = new SubresourceFootPrint { Format = Format.B8G8R8A8_UNorm, Width = (uint)width, Height = (uint)height, Depth = 1, RowPitch = pitch } };
-        list.ResourceBarrierTransition(texture, ResourceStates.Common, ResourceStates.CopySource);
+        list.ResourceBarrierTransition(texture, state, ResourceStates.CopySource);
         list.CopyTextureRegion(new TextureCopyLocation(readback, footprint), 0, 0, 0, new TextureCopyLocation(texture, 0));
-        list.ResourceBarrierTransition(texture, ResourceStates.CopySource, ResourceStates.Common);
+        list.ResourceBarrierTransition(texture, ResourceStates.CopySource, state);
         list.Close();
         queue.ExecuteCommandList(list);
         using var fence = device.CreateFence(0);

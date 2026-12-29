@@ -60,7 +60,7 @@ internal sealed partial class PreviewForm : Form
 	private FileSystemWatcher? _settingsWatcher;
     private readonly System.Windows.Forms.Timer _settingsPoll = new() { Interval = 100 };
     private int _settingsDirty;
-    private string? _lastSettingsJson;
+    private byte[]? _lastSettingsJson;
     private int _settingsPollTicks;
 
 	private IPreviewRenderer? _gpuRenderer;
@@ -102,6 +102,7 @@ internal sealed partial class PreviewForm : Form
 		StartPosition = FormStartPosition.CenterScreen;
 		TopMost = options.AlwaysOnTop;
 		KeyPreview = true;
+		_previewPanel.AccessibleName = "Video viewport";
 		_previewPanel.BackColor = Color.Black;
 		_previewPanel.Dock = DockStyle.Fill;
 		Controls.Add(_previewPanel);
@@ -119,6 +120,7 @@ internal sealed partial class PreviewForm : Form
 		_fpsOverlayLabel.TextAlign = ContentAlignment.MiddleCenter;
 		_fpsOverlayLabel.Visible = false;
 		Controls.Add(_fpsOverlayLabel);
+        SetupCinema();
 		_reshadeTipPanel.CloseRequested += (object? _, EventArgs _) =>
 		{
 			HideReShadeTip();
@@ -168,11 +170,13 @@ internal sealed partial class PreviewForm : Form
             e.Cancel = true;
             if (_closePending) return;
             _closePending = true;
+            _logger.Info($"Preview close requested: {e.CloseReason}.");
             await StopPreviewAsync();
             _closeAllowed = true;
             Close();
         };
         Resize += (_, _) => PublishRenderSurface();
+        LocationChanged += (_, _) => RefreshMonitor();
         _previewPanel.HandleCreated += (_, _) => PublishRenderSurface();
         _previewPanel.HandleDestroyed += (_, _) =>
         {
@@ -180,12 +184,16 @@ internal sealed partial class PreviewForm : Form
             _frameReady.Set();
         };
 		KeyDown += OnKeyDown;
+        KeyUp += (_, e) => _pressed.Remove(e.KeyCode);
+        Deactivate += (_, _) => _pressed.Clear();
 		DoubleClick += (object? _, EventArgs _) =>
 		{
 			ToggleFullscreen();
 		};
 		_previewPanel.DoubleClick += (object? _, EventArgs _) =>
 		{
+            _singleClick.Stop();
+            if (_cinema.Locked || _ignoreClick) return;
 			ToggleFullscreen();
 		};
 		_previewPanel.Resize += (object? _, EventArgs _) =>
@@ -201,10 +209,16 @@ internal sealed partial class PreviewForm : Form
 		try
 		{
 			_previewPanel.Controls.Clear();
+            StartReporting();
 			LoadRenderSettings();
-			StartSettingsWatcher();
+            if (_statusChannel?.HasRenderSettings != true) StartSettingsWatcher();
 			StartParentWatcher();
 			ShowReShadeTip();
+            if (_options.DeviceId == MediaSettings.DeviceId)
+            {
+                StartMedia();
+                return;
+            }
 			if (string.IsNullOrWhiteSpace(_options.DeviceId))
 			{
 				ShowStatus("No video device selected.");
@@ -229,10 +243,17 @@ internal sealed partial class PreviewForm : Form
 				int valueOrDefault = formatIndex.GetValueOrDefault();
 				TryApplyFormat(_source, valueOrDefault);
 			}
+            if (GetRenderSettingsSnapshot().Output.HdrCaptureEnabled) RequireP010Source(_source);
 			if (GetRenderSettingsSnapshot().DisableProcessing)
 			{
 				_logger.Info("MirrorDeck image enhancements are disabled; keeping the D3D renderer active so live setting changes do not rebuild the preview.");
 			}
+            if (GetRenderSettingsSnapshot().Output.HdrCaptureEnabled)
+            {
+                ConnectHdrSink();
+            }
+            else
+            {
 			_sampleGrabberFilter = (IBaseFilter)new SampleGrabber();
 			_sampleGrabber = (ISampleGrabber)_sampleGrabberFilter;
 			AMMediaType mediaType = new AMMediaType
@@ -257,6 +278,7 @@ internal sealed partial class PreviewForm : Form
 			}
 			DsError.ThrowExceptionForHR(num);
 			ReadConnectedMediaType();
+            }
 			_mediaControl = (IMediaControl)_graph;
 			DsError.ThrowExceptionForHR(_mediaControl.Run());
 			EnableHighResolutionTimer();
@@ -266,6 +288,7 @@ internal sealed partial class PreviewForm : Form
 		catch (Exception ex)
 		{
 			_logger.Error("Processed preview failed to start.", ex);
+            _previewStatus = _previewStatus with { Error = ex.Message };
 			ShowStatus(ex.Message);
 		}
 	}
@@ -274,10 +297,21 @@ internal sealed partial class PreviewForm : Form
 	{
 		try
 		{
-			_graphicsCapture = WindowsGraphicsCaptureMirror.Create(sourceId, _options.CaptureCursor, QueueGraphicsCaptureFrame, _logger.Info);
+            bool hdr = GetRenderSettingsSnapshot().Output.HdrCaptureEnabled;
+            _framePixelFormat = hdr ? CapturePixelFormat.ScRgbFloat16 : CapturePixelFormat.Bgra8;
+			_graphicsCapture = WindowsGraphicsCaptureMirror.Create(sourceId, _options.CaptureCursor, QueueGraphicsCaptureFrame, _logger.Info, hdr);
+            var owner = _graphicsCapture;
+            owner.SourceClosed += () => PostUi(() =>
+            {
+                if (_graphicsCapture != owner) return;
+                _logger.Info("Closing preview because the mirrored source closed.");
+                Close();
+            });
+            _graphicsCapture.SetLowLatency(GetRenderSettingsSnapshot().LowLatencyMode);
+            ApplyCaptureRate(GetRenderSettingsSnapshot().CaptureOverlay.DesktopFps);
 			_frameWidth = _graphicsCapture.Width;
 			_frameHeight = _graphicsCapture.Height;
-			_frameStride = _frameWidth * 4;
+            _frameStride = _frameWidth * (hdr ? 8 : 4);
 			_frameBottomUp = false;
 			EnableHighResolutionTimer();
 			StartRenderWorker();
@@ -287,11 +321,13 @@ internal sealed partial class PreviewForm : Form
 		}
 		catch (Exception exception)
 		{
+            if (GetRenderSettingsSnapshot().Output.HdrCaptureEnabled)
+                throw new InvalidOperationException("HDR desktop capture requires Windows Graphics Capture. Disable HDR to use compatibility capture.", exception);
 			_logger.Error("Windows Graphics Capture failed; falling back to compatibility desktop capture.", exception);
 			_graphicsCapture?.Dispose();
 			_graphicsCapture = null;
 			_desktopCapture = DesktopMirrorCapture.Create(sourceId, _options.CaptureCursor);
-			ClientSize = new Size(_desktopCapture.Bounds.Width, _desktopCapture.Bounds.Height);
+            ApplyCaptureRate(GetRenderSettingsSnapshot().CaptureOverlay.DesktopFps);
 			_frameWidth = _desktopCapture.Bounds.Width;
 			_frameHeight = _desktopCapture.Bounds.Height;
 			_frameStride = _frameWidth * 4;
@@ -303,6 +339,13 @@ internal sealed partial class PreviewForm : Form
 			_logger.Info($"Compatibility desktop mirror started: {sourceId}, source={_frameWidth}x{_frameHeight}.");
 		}
 	}
+
+    private void ApplyCaptureRate(int rate)
+    {
+        _graphicsCapture?.SetCaptureRate(rate);
+        if (_graphicsCapture != null) Volatile.Write(ref _sourceFps, rate == 0 ? 60 : rate);
+        else if (_desktopCapture != null) Volatile.Write(ref _sourceFps, rate == 30 ? 30 : 60);
+    }
 
 	private void QueueGraphicsCaptureFrame(byte[] pixels, int width, int height, int stride, double timestamp)
 	{
@@ -374,9 +417,21 @@ internal sealed partial class PreviewForm : Form
 	private async Task StopPreviewAsync()
     {
         _stopping = true;
+        EndRegion();
+        _frameGestureTimer.Dispose();
+        _singleClick.Stop();
+        _singleClick.Dispose();
+        _recorder?.Stop();
+        _camera?.Dispose();
+        _camera = null;
         _renderStop.Cancel();
         _frameReady.Set();
         _renderTimer.Stop();
+        _statusTimer.Stop();
+        _statusTimer.Dispose();
+        _statusChannel?.Dispose();
+        _playerSource?.Dispose();
+        _playerSource = null;
 		_desktopCaptureTimer.Stop();
 		_reshadeTipTimer.Stop();
 		_parentWatchTimer.Stop();
@@ -453,6 +508,15 @@ internal sealed partial class PreviewForm : Form
             }
         }
         lock (_frameLock) _frames.Dispose();
+        if (_recorder is { } recorder)
+        {
+            if (await Task.WhenAny(recorder.Completion, Task.Delay(14000)) != recorder.Completion)
+            {
+                recorder.Cancel();
+                _logger.Error("Recording encoder timed out at shutdown.");
+            }
+            else _logger.Info("Recorder: " + recorder.Status.Detail);
+        }
         Interlocked.Exchange(ref _pendingBitmap, null)?.Dispose();
 		_previewPanel.ClearFrame();
 		_logger.Info("Processed preview stopped.");
@@ -468,6 +532,13 @@ internal sealed partial class PreviewForm : Form
 		try
 		{
 			DsError.ThrowExceptionForHR(_sampleGrabber.GetConnectedMediaType(aMMediaType));
+            if (aMMediaType.subType == new Guid("30313050-0000-0010-8000-00aa00389b71"))
+            {
+                ReadHdrCaptureFormat(aMMediaType);
+                return;
+            }
+            if (GetRenderSettingsSnapshot().Output.HdrCaptureEnabled)
+                throw new InvalidOperationException("HDR10 capture requires a raw P010 format from the capture card. The driver did not provide P010.");
 			if (aMMediaType.formatPtr == IntPtr.Zero || aMMediaType.formatType != FormatType.VideoInfo)
 			{
 				throw new InvalidOperationException("The capture graph did not expose a VideoInfo RGB32 format.");
@@ -498,19 +569,28 @@ internal sealed partial class PreviewForm : Form
 
 	private void LoadRenderSettings()
 	{
-		if (string.IsNullOrWhiteSpace(_options.SettingsPath) || !File.Exists(_options.SettingsPath))
-		{
-			return;
-		}
 		try
 		{
-            using var stream = File.Open(_options.SettingsPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-            using var reader = new StreamReader(stream);
-            string json = reader.ReadToEnd();
-            if (json == _lastSettingsJson) return;
+            byte[] json;
+            if (_statusChannel?.HasRenderSettings == true)
+            {
+                if (_statusChannel.ReadRenderSettings() is not { } data) return;
+                json = data;
+            }
+            else
+            {
+                if (string.IsNullOrWhiteSpace(_options.SettingsPath) || !File.Exists(_options.SettingsPath)) return;
+                using var stream = File.Open(_options.SettingsPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                using var reader = new StreamReader(stream);
+                json = System.Text.Encoding.UTF8.GetBytes(reader.ReadToEnd());
+            }
+            if (json.AsSpan().SequenceEqual(_lastSettingsJson)) return;
             var previewRenderSettings = JsonSerializer.Deserialize<PreviewRenderSettings>(json, _jsonOptions);
 			if (previewRenderSettings != null)
 			{
+                if (_framingPending) previewRenderSettings.Picture.ApplyFraming(_pendingFraming);
+                if (_pendingPictureEdit is { } change)
+                    previewRenderSettings = previewRenderSettings.WithPictureEdit(change.Command,change.Value);
                 ApplyLiveWindowSettings(previewRenderSettings);
 				lock (_settingsLock)
 				{
@@ -518,7 +598,8 @@ internal sealed partial class PreviewForm : Form
 				}
                 Interlocked.Increment(ref _settingsRevision);
                 _frameReady.Set();
-				_logger.Info($"Loaded live render settings: filter={previewRenderSettings.Scaling.Filter}, sharp={previewRenderSettings.Scaling.Sharpness:0.00}, clean={previewRenderSettings.Enhancement.CleanUpscalingEnabled}, enhancementsDisabled={previewRenderSettings.DisableProcessing}, fpsCap={previewRenderSettings.FpsCap}.");
+                if (_lastSettingsJson == null)
+                    _logger.Info($"Initial render settings: filter={previewRenderSettings.Scaling.Filter}, live channel={_statusChannel?.HasRenderSettings==true}, fpsCap={previewRenderSettings.FpsCap}.");
 				UpdateFpsOverlay(previewRenderSettings, null);
                 _lastSettingsJson = json;
 			}
@@ -595,7 +676,20 @@ internal sealed partial class PreviewForm : Form
         }
         Opacity = double.IsFinite(next.Window.Opacity) ? Math.Clamp(next.Window.Opacity, .35, 1) : 1;
         _graphicsCapture?.SetCaptureCursor(next.CaptureOverlay.CaptureMousePointer);
+        _graphicsCapture?.SetLowLatency(next.LowLatencyMode);
+        ApplyCaptureRate(next.CaptureOverlay.DesktopFps);
         _desktopCapture?.SetCaptureCursor(next.CaptureOverlay.CaptureMousePointer);
+        _playerSource?.Apply(next.Media);
+        if (!next.Window.ShowNotices) _notice.Clear();
+        else if (_lastSettingsJson!=null)
+        {
+            if (before.Window.AlwaysOnTop!=next.Window.AlwaysOnTop)
+                Notify(next.Window.AlwaysOnTop ? "Always on top" : "Always on top off");
+            else if (_playerSource!=null && before.Media.Muted!=next.Media.Muted)
+                Notify(next.Media.Muted ? "Playback muted" : "Playback unmuted");
+            else if (_playerSource==null && before.MonitorMuted!=next.MonitorMuted && next.MonitorAvailable)
+                Notify(next.MonitorMuted ? "Monitor muted" : "Monitor unmuted");
+        }
     }
 
     private void FitLaunchWindow()
@@ -613,8 +707,25 @@ internal sealed partial class PreviewForm : Form
     {
         if (message.Msg == 0x804d && !_closePending)
         {
+            var command = (PreviewCommand)(int)message.WParam;
+            if (_statusChannel == null || !_statusChannel.TryReceive(command,(int)message.LParam,out long payload) ||
+                payload is < int.MinValue or > int.MaxValue) return;
+            int value = (int)payload;
+            if (command == PreviewCommand.SettingsChanged) { LoadRenderSettings(); return; }
+            if (command == PreviewCommand.Notice)
+            {
+                if (_statusChannel.ReadNotice(value) is { } text) Notify(text);
+                return;
+            }
+            if (command == PreviewCommand.GpuTiming) { _gpuTiming = value == 1; return; }
+            if (command == PreviewCommand.PickRegion) { BeginRegion(); return; }
+            RecordCommand(command, value, (int)message.LParam);
+            if (_playerSource != null) MediaCommand(command, value);
             if ((PreviewCommand)(int)message.WParam == PreviewCommand.Fullscreen) ToggleFullscreen();
             if ((PreviewCommand)(int)message.WParam == PreviewCommand.Screenshot) SaveVisiblePreview();
+            if ((PreviewCommand)(int)message.WParam == PreviewCommand.Freeze) ToggleFreeze();
+            if ((PreviewCommand)(int)message.WParam == PreviewCommand.LockControls) ToggleControlLock();
+            if ((PreviewCommand)(int)message.WParam == PreviewCommand.QuickPicture) ToggleQuickPicture();
             return;
         }
         base.WndProc(ref message);
@@ -622,32 +733,85 @@ internal sealed partial class PreviewForm : Form
 
     private void SaveVisiblePreview()
     {
-        try
-        {
-            string folder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyPictures), "MirrorDeck");
-            Directory.CreateDirectory(folder);
-            var bounds = _previewPanel.RectangleToScreen(_previewPanel.ClientRectangle);
-            using var bitmap = new Bitmap(bounds.Width, bounds.Height);
-            using (var graphics = Graphics.FromImage(bitmap)) graphics.CopyFromScreen(bounds.Location, Point.Empty, bounds.Size);
-            bitmap.Save(Path.Combine(folder, DateTime.Now.ToString("yyyyMMdd-HHmmss-fff") + ".png"), System.Drawing.Imaging.ImageFormat.Png);
-            _logger.Info("Preview screenshot saved to " + folder);
-        }
-        catch (Exception ex) { _logger.Error("Saving preview screenshot failed.", ex); }
+        if (_stopping || _renderThread == null) return;
+        RequestStill(new StillCapture(this));
     }
 
-	private void OnKeyDown(object? sender, KeyEventArgs e)
-	{
-		if (MatchesHotkey(e, GetRenderSettingsSnapshot().Hotkeys.Fullscreen))
-		{
-			ToggleFullscreen();
-			e.Handled = true;
-		}
-		else if (e.KeyCode == Keys.Escape && _fullscreen)
-		{
-			ToggleFullscreen();
-			e.Handled = true;
-		}
-	}
+    private readonly HashSet<Keys> _pressed = new();
+    private void ToggleFreeze()
+    {
+        if (_playerSource != null) { _playerSource.Toggle("freeze"); return; }
+        _frozen = !_frozen;
+        Notify(_frozen ? "Preview frozen" : "Live preview");
+        Text = _frozen ? "MirrorDeck Preview (frozen)" : "MirrorDeck Preview";
+        _frameReady.Set();
+    }
+
+    [DllImport("user32.dll", EntryPoint = "PostMessageW")]
+    private static extern bool PostParentMessage(nint handle, uint msg, nint wParam, nint lParam);
+
+    private void SendParent(PreviewCommand command, long value = 0)
+    {
+        if (_stopping || _statusChannel == null || _options.ParentProcessId is not int pid) return;
+        nint window = _statusChannel.RemoteWindow(pid);
+        if (window != 0) PostParentMessage(window, 0x804e, (nint)command, _statusChannel.Issue(command,value));
+    }
+
+    private string? _unlockedTitle;
+    private void ToggleControlLock()
+    {
+        EndRegion();
+        CommitFraming();
+        _quick?.Dismiss();
+        if (!_cinema.Locked) _unlockedTitle = Text;
+        _cinema.SetLock(!_cinema.Locked);
+        Notify(_cinema.Locked ? "Controls locked" : "Controls unlocked");
+        Text = _cinema.Locked ? "MirrorDeck Preview (controls locked)" : _unlockedTitle ?? "MirrorDeck Preview";
+    }
+
+    private void OnKeyDown(object? sender, KeyEventArgs e)
+    {
+        if (_pickingRegion)
+        {
+            if (e.KeyCode==Keys.Escape) EndRegion();
+            e.Handled = true;
+            return;
+        }
+        if (_quick?.HandleKey(e.KeyData)==true)
+        {
+            e.Handled = true;
+            return;
+        }
+        if (!_pressed.Add(e.KeyCode)) return;
+        var keys = GetRenderSettingsSnapshot().Hotkeys;
+        if (MatchesHotkey(e, keys.Controls))
+        {
+            ToggleControlLock();
+            e.Handled = true;
+            return;
+        }
+        if (MatchesHotkey(e, keys.QuickPicture) && !(e.KeyData == Keys.Home && ReShadeBootstrapper.LocalProxyLoaded))
+            ToggleQuickPicture();
+        else if (MatchesHotkey(e, keys.Fullscreen) || (e.KeyCode == Keys.Escape && _fullscreen)) ToggleFullscreen();
+        else if (MatchesHotkey(e, keys.Screenshot)) SaveVisiblePreview();
+        else if (MatchesHotkey(e, keys.Compare)) SendParent(PreviewCommand.Compare);
+        else if (MatchesHotkey(e, keys.ToggleEffects)) SendParent(PreviewCommand.ToggleEffects);
+        else if (MatchesHotkey(e, keys.ToggleChain)) SendParent(PreviewCommand.ToggleChain);
+        else if (MatchesHotkey(e, keys.PreviousLook)) SendParent(PreviewCommand.PrevProfile);
+        else if (MatchesHotkey(e, keys.NextLook)) SendParent(PreviewCommand.NextProfile);
+        else if (MatchesHotkey(e, keys.Record)) SendParent(PreviewCommand.Record);
+        else if (MatchesHotkey(e, keys.Replay)) SendParent(PreviewCommand.SaveReplay);
+        else if (MatchesHotkey(e, keys.Freeze)) ToggleFreeze();
+        else if (MatchesHotkey(e, keys.Mute)) SendParent(PreviewCommand.Mute);
+        else if (MatchesHotkey(e, keys.StatsOverlay)) SendParent(PreviewCommand.Overlay);
+        else if (MatchesHotkey(e, keys.AlwaysOnTop)) SendParent(PreviewCommand.Topmost);
+        else if (MatchesHotkey(e, keys.RelaunchPreview)) SendParent(PreviewCommand.Relaunch);
+        else if (_playerSource != null && e.Modifiers == Keys.None && e.KeyCode == Keys.Space) _playerSource.Toggle("space");
+        else if (_playerSource != null && e.Modifiers == Keys.None && e.KeyCode == Keys.Right) _playerSource.SeekBy(5);
+        else if (_playerSource != null && e.Modifiers == Keys.None && e.KeyCode == Keys.Left) _playerSource.SeekBy(-5);
+        else return;
+        e.Handled = true;
+    }
 
 	private static bool MatchesHotkey(KeyEventArgs e, string? hotkey)
 	{
@@ -715,13 +879,19 @@ internal sealed partial class PreviewForm : Form
 			using Process process = Process.GetProcessById(valueOrDefault);
 			if (process.HasExited)
 			{
+                _logger.Info("Closing because the settings process exited.");
 				Close();
 			}
 		}
-		catch
+		catch (ArgumentException)
 		{
+            _logger.Info("Closing because the settings process is no longer available.");
 			Close();
 		}
+        catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception)
+        {
+            _logger.Info("Retrying parent process check: " + ex.Message);
+        }
 	}
 
 	private void ShowReShadeTip()
@@ -767,7 +937,14 @@ internal sealed partial class PreviewForm : Form
 			_fpsOverlayLabel.Text = "-- fps";
 		}
 		double num = Math.Clamp(settings.CaptureOverlay.FramerateScale, 0.75, 2.0);
-		_fpsOverlayLabel.Font = new Font("Segoe UI Semibold", (float)(13.0 * num), FontStyle.Bold, GraphicsUnit.Pixel);
+        float size = (float)(13.0 * num);
+        if (_fpsOverlayLabel.Tag == null || Math.Abs(size - _fpsOverlayLabel.Font.Size) > .1)
+        {
+            var old = _fpsOverlayLabel.Font;
+            _fpsOverlayLabel.Font = new Font("Segoe UI Semibold",size, FontStyle.Bold, GraphicsUnit.Pixel);
+            if (_fpsOverlayLabel.Tag != null) old.Dispose();
+            _fpsOverlayLabel.Tag = true;
+        }
 		LayoutFpsOverlay(settings.CaptureOverlay);
 		_fpsOverlayLabel.Visible = true;
 		_fpsOverlayLabel.BringToFront();

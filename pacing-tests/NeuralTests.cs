@@ -26,7 +26,12 @@ internal static class NeuralTests
                 var s = new PreviewRenderSettings { DisableProcessing = false, VSyncEnabled = false };
                 s.Scaling.Sharpness = 0;
                 s.Scaling.Filter = ScalingFilter.Dlss5;
-                s.Scaling.Neural.WorkHeight = 720;
+                s.Scaling.Neural.WorkHeight = args.Contains("--nr-native-size") ? 2160 : 720;
+                if (args.Contains("--nr-native-size"))
+                {
+                    s.Scaling.Neural.Style = NeuralStyle.Cinematic;
+                    s.Scaling.Neural.SkinStructure = 1;
+                }
                 var drain = typeof(D3D12PreviewRenderer).GetMethod("WaitForGpu", BindingFlags.NonPublic | BindingFlags.Instance)!;
                 var pixels = ScalingTests.Pattern(1920, 1080);
                 var output = new Size(3840, 2160);
@@ -54,6 +59,32 @@ internal static class NeuralTests
                 double difference = ScalingTests.Difference(active, bypass);
                 if (difference < .05 || difference > 60) throw new Exception("NR output difference out of bounds: " + difference);
                 Console.WriteLine("NR difference " + difference);
+                var nr = s.Scaling.Neural;
+                Bitmap SampleGuard(PictureGuard guard,double gain)
+                {
+                    nr.Intensity=2;
+                    nr.Gain=gain;
+                    nr.Guard=guard;
+                    for(int i=0;i<6;i++) renderer.Render(pixels,1920,1080,7680,false,output,s);
+                    if (!ReferenceEquals(context,native.GetValue(renderer))) throw new Exception("Guard reset the NGX context");
+                    return NativeDlssTests.ReadBack(renderer);
+                }
+                using (var high=SampleGuard(PictureGuard.Off,3))
+                using (var auto=SampleGuard(PictureGuard.Auto,3))
+                {
+                    double raw=ScalingTests.Difference(high,bypass);
+                    double adjusted=ScalingTests.Difference(auto,bypass);
+                    if (raw<=difference || adjusted>=raw || adjusted<=0) throw new Exception($"NR gain response: {difference} / {raw} / {adjusted}");
+                    Console.WriteLine($"PASS: single-pass NR mean change: normal {difference:F2}, 3x gain {raw:F2}, auto protected {adjusted:F2}");
+                }
+                nr.UseStyleValues();
+                nr.Luma=nr.Color=1;
+                using (var manual=SampleGuard(PictureGuard.Manual,5))
+                {
+                    if (ScalingTests.Difference(manual,bypass)>.01) throw new Exception("Full color and lightness retention not preserved");
+                }
+                nr.Guard=PictureGuard.Off; nr.Gain=1;
+                Console.WriteLine("PASS: manual source retention and live guard changes");
                 if (!ReferenceEquals(context, native.GetValue(renderer))) throw new Exception("Intensity discarded NR context");
                 s.Scaling.Filter = ScalingFilter.FsrEasu;
                 renderer.Render(pixels, 1920, 1080, 7680, false, output, s);

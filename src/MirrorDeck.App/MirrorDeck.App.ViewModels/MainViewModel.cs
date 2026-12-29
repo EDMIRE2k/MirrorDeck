@@ -12,6 +12,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.ComponentModel.__Internals;
+using MirrorDeck.App.Services;
 using MirrorDeck.Core.Models;
 using MirrorDeck.Core.Services;
 using MirrorDeck.Rendering;
@@ -66,7 +67,7 @@ public sealed class MainViewModel : ObservableObject
 			await _audioPassthrough.StopAsync();
 			await _videoPreview.StopAsync();
 			if (_videoPreview.IsRunning)
-				throw new InvalidOperationException("Close the preview before changing ReShade.");
+				throw new InvalidOperationException("Close the preview before installing an update.");
 			OnPropertyChanged(nameof(IsVideoRunning));
 			OnPropertyChanged(nameof(IsAudioRunning));
 		}
@@ -124,7 +125,18 @@ public sealed class MainViewModel : ObservableObject
 	[ObservableProperty]
 	private bool dlssInstallStatusOk;
 
-	public bool IsLoadingFormats { get; private set; }
+    private bool _isLoadingFormats;
+    public bool IsLoadingFormats
+    {
+        get => _isLoadingFormats;
+        private set
+        {
+            if (SetProperty(ref _isLoadingFormats, value)) OnPropertyChanged(nameof(FormatPlaceholder));
+        }
+    }
+
+    public string FormatPlaceholder => SelectedVideoDevice == null ? "Select a source" :
+        IsLoadingFormats ? "Detecting input format..." : "Automatic (device default)";
 
 	public bool IsRefreshingDevices { get; private set; }
 
@@ -147,19 +159,65 @@ public sealed class MainViewModel : ObservableObject
 
 	public ObservableCollection<SavedConfigInfo> SavedConfigs { get; } = new ObservableCollection<SavedConfigInfo>();
 
-	public IReadOnlyList<CaptureSourceTypeOption> CaptureSourceTypes { get; } = new _003C_003Ez__ReadOnlyArray<CaptureSourceTypeOption>(new CaptureSourceTypeOption[3]
+	public IReadOnlyList<CaptureSourceTypeOption> CaptureSourceTypes { get; } = new _003C_003Ez__ReadOnlyArray<CaptureSourceTypeOption>(new CaptureSourceTypeOption[4]
 	{
 		new CaptureSourceTypeOption("Video Devices", CaptureSourceType.VideoDevices),
 		new CaptureSourceTypeOption("Desktop", CaptureSourceType.Desktop),
-		new CaptureSourceTypeOption("Window", CaptureSourceType.Window)
+		new CaptureSourceTypeOption("Window", CaptureSourceType.Window),
+        new CaptureSourceTypeOption("Remote",CaptureSourceType.Remote)
 	});
 
 	public IReadOnlyList<OutputResolutionMode> OutputResolutionModes { get; } = Enum.GetValues<OutputResolutionMode>();
 
 	public IReadOnlyList<AspectMode> AspectModes { get; } = Enum.GetValues<AspectMode>();
 
-    public PreviewGpuInfo Gpu { get; }
-    public IReadOnlyList<ScalingFilter> ScalingFilters => PreviewGpu.Filters(Gpu.SupportsDlss);
+    private readonly PreviewGpuInfo[] _adapters;
+    public PreviewGpuInfo Gpu { get; private set; }
+    public GraphicsOption[] GraphicsOptions { get; }
+    public string GraphicsAdapter
+    {
+        get => Settings.GraphicsAdapter;
+        set
+        {
+            if (value == null || Settings.GraphicsAdapter == value || IsVideoRunning || IsBusy) return;
+            Settings.GraphicsAdapter = value;
+            SelectAdapter(Settings);
+            OnPropertyChanged(nameof(GraphicsAdapter));
+            RefreshSettingsBindings();
+            StatusText = "Processing on " + Gpu.Name;
+        }
+    }
+
+    private void SelectAdapter(MirrorDeckSettings profile)
+    {
+        var selected = _adapters.FirstOrDefault(item => item.Id == profile.GraphicsAdapter);
+        if (selected == null) profile.GraphicsAdapter = "";
+        var previous = Gpu;
+        Gpu = selected ?? _adapters[0];
+        ValidateFilters(profile.Scaling, profile.Chain);
+        if (previous == Gpu) return;
+        OnPropertyChanged(nameof(Gpu));
+        OnPropertyChanged(nameof(ScalingFilters));
+        OnPropertyChanged(nameof(LayerKinds));
+        OnPropertyChanged(nameof(LayerFilters));
+    }
+
+    private bool ValidateFilters(ScalingSettings scaling,EffectChain chain)
+    {
+        ScalingFilter Supported(ScalingFilter filter) => PreviewGpu.Validate(filter,Gpu.SupportsDlss,Gpu.SupportsFsr41,Gpu.SupportsXeSS);
+        bool replaced = Supported(scaling.Filter) != scaling.Filter;
+        scaling.Filter = Supported(scaling.Filter);
+        foreach (var layer in chain.Layers.Concat(chain.Nodes))
+        {
+            if (!Gpu.SupportsDlss && layer.Kind == EffectKind.Neural && layer.Enabled) { layer.Enabled = false; replaced=true; }
+            if (layer.Kind == EffectKind.Scale && Supported(layer.Scaling.Filter)!=layer.Scaling.Filter) replaced = true;
+            layer.Scaling.Filter = Supported(layer.Scaling.Filter);
+        }
+        return replaced;
+    }
+    public IReadOnlyList<ScalingFilter> ScalingFilters => PreviewGpu.Filters(Gpu.SupportsDlss, Gpu.SupportsFsr41, Gpu.SupportsXeSS);
+    public ScalingFilter[] LayerFilters => ScalingFilters.Where(filter => filter != ScalingFilter.Dlss5).ToArray();
+    public EffectKind[] LayerKinds => Enum.GetValues<EffectKind>().Where(k => k != EffectKind.Neural || Gpu.SupportsDlss).ToArray();
     public IReadOnlyList<NeuralStyle> NeuralStyles { get; } = Enum.GetValues<NeuralStyle>();
     public IReadOnlyList<NeuralPreset> NeuralPresets { get; } = Enum.GetValues<NeuralPreset>();
     public IReadOnlyList<int> NeuralWorkHeights { get; } = new[] { 360, 540, 720, 1080, 1440, 2160 };
@@ -181,9 +239,35 @@ public sealed class MainViewModel : ObservableObject
 	public IReadOnlyList<PresetDefinition> Presets => PresetCatalog.All;
 
 	public bool IsVideoRunning => _videoPreview.IsRunning;
-    public void RefreshPreviewState() => OnPropertyChanged(nameof(IsVideoRunning));
+    public void RefreshPreviewState()
+    {
+        OnPropertyChanged(nameof(IsVideoRunning));
+        OnPropertyChanged(nameof(PlayingMedia));
+    }
 
 	public bool IsAudioRunning => _audioPassthrough.IsRunning;
+    public bool MonitorInput => Settings.Audio.Enabled && (Settings.CaptureSourceType == CaptureSourceType.VideoDevices || Settings.MonitorExternalInput);
+    public string AudioSignalStatus => !MonitorInput ? "Audio disabled" : SelectedAudioInputDevice == null
+        ? string.IsNullOrWhiteSpace(Settings.SelectedAudioInputDeviceId) ? "No audio input selected" : "Saved audio input unavailable"
+        : SelectedAudioOutputDevice == null && !string.IsNullOrWhiteSpace(Settings.SelectedAudioOutputDeviceId) ? "Saved audio output unavailable"
+        : _audioPassthrough.Status.Detail + (Settings.Audio.Muted ? " / Muted" : Settings.Audio.Volume == 0 ? " / Volume zero" : "");
+    public double AudioSignalLevel => _audioPassthrough.Status.Peak * 100;
+    public string AudioBackend => SelectedAudioInputDevice == null ? "No input" : SelectedAudioInputDevice.IsDirectShow ? "DirectShow PCM" : "WASAPI";
+    public string CaptureSummary => SelectedVideoDevice?.Name ?? "No capture source";
+    public string CaptureFormatSummary => SelectedVideoFormat?.DisplayName ?? FormatPlaceholder;
+    public void RefreshAudioStatus()
+    {
+        OnPropertyChanged(nameof(MonitorInput));
+        OnPropertyChanged(nameof(IsAudioRunning));
+        OnPropertyChanged(nameof(AudioSignalStatus));
+        OnPropertyChanged(nameof(AudioSignalLevel));
+    }
+    public void MatchAudioToVideo()
+    {
+        SelectedAudioInputDevice = AudioSourceSelection.Choose(AudioInputDevices, null, SelectedVideoDevice);
+        Settings.SelectedAudioInputDeviceId = SelectedAudioInputDevice?.Id;
+        RefreshAudioStatus();
+    }
 
 	public string SettingsPath => _settingsStore.SettingsPath;
 
@@ -203,16 +287,32 @@ public sealed class MainViewModel : ObservableObject
 		set
 		{
 
+            value.Appearance ??= new();
+            value.Audio ??= new();
+            value.CaptureOverlay ??= new();
+            value.Enhancement ??= new();
+            value.Output ??= new();
+            value.Window ??= new();
+            if (value.RestoreQueueOnStartup) value.OpenLastDeviceOnStartup = false;
+            value.Hotkeys ??= new();
+            value.Latency ??= new();
+            value.Latency.MotionMultiplier = Math.Clamp(value.Latency.MotionMultiplier,1,4);
+            value.Picture ??= new();
+            value.Media ??= new();
+            value.Chain = (value.Chain ?? new()).Copy();
+            value.Recording = (value.Recording ?? new()).Copy();
+            value.Color ??= new();
             value.Scaling ??= new();
             value.Scaling.Neural ??= new();
             value.PreviewWindow ??= new();
-            value.Scaling.Filter = PreviewGpu.Validate(value.Scaling.Filter, Gpu.SupportsDlss);
+            SelectAdapter(value);
 
 			if (!EqualityComparer<MirrorDeckSettings>.Default.Equals(settings, value))
 			{
 				OnPropertyChanging(__KnownINotifyPropertyChangingArgs.Settings);
 				settings = value;
 				OnPropertyChanged(__KnownINotifyPropertyChangedArgs.Settings);
+                OnPropertyChanged(nameof(GraphicsAdapter));
 			}
 		}
 	}
@@ -232,6 +332,9 @@ public sealed class MainViewModel : ObservableObject
 				OnPropertyChanging(__KnownINotifyPropertyChangingArgs.SelectedVideoDevice);
 				selectedVideoDevice = value;
 				OnPropertyChanged(__KnownINotifyPropertyChangedArgs.SelectedVideoDevice);
+                OnPropertyChanged(nameof(FormatPlaceholder));
+                OnPropertyChanged(nameof(CaptureSummary));
+                OnPropertyChanged(nameof(CaptureFormatSummary));
 			}
 		}
 	}
@@ -251,6 +354,7 @@ public sealed class MainViewModel : ObservableObject
 				OnPropertyChanging(__KnownINotifyPropertyChangingArgs.SelectedVideoFormat);
 				selectedVideoFormat = value;
 				OnPropertyChanged(__KnownINotifyPropertyChangedArgs.SelectedVideoFormat);
+                OnPropertyChanged(nameof(CaptureFormatSummary));
 			}
 		}
 	}
@@ -270,6 +374,8 @@ public sealed class MainViewModel : ObservableObject
 				OnPropertyChanging(__KnownINotifyPropertyChangingArgs.SelectedAudioInputDevice);
 				selectedAudioInputDevice = value;
 				OnPropertyChanged(__KnownINotifyPropertyChangedArgs.SelectedAudioInputDevice);
+                OnPropertyChanged(nameof(AudioBackend));
+                RefreshAudioStatus();
 			}
 		}
 	}
@@ -449,13 +555,18 @@ public sealed class MainViewModel : ObservableObject
 		}
 	}
 
-	public MainViewModel(IVideoDeviceEnumerator videoEnumerator, IVideoPreviewSession videoPreview, IAudioDeviceEnumerator audioEnumerator, IAudioPassthroughSession audioPassthrough, ISettingsStore settingsStore, IAppLogger logger, PreviewGpuInfo? gpu = null)
+	public MainViewModel(IVideoDeviceEnumerator videoEnumerator, IVideoPreviewSession videoPreview, IAudioDeviceEnumerator audioEnumerator, IAudioPassthroughSession audioPassthrough, ISettingsStore settingsStore, IAppLogger logger, PreviewGpuInfo? gpu = null, params PreviewGpuInfo[] extraAdapters)
 	{
-        Gpu = gpu ?? PreviewGpu.Detect();
+        _adapters = gpu == null ? PreviewGpu.DetectAll() : [gpu, ..extraAdapters];
+        Gpu = _adapters[0];
+        GraphicsOptions = [new GraphicsOption("", "Automatic  /  " + Gpu.Name),
+            .. _adapters.Where(d => d.Id.Length>0).Select((d,i) => new GraphicsOption(d.Id,
+                _adapters.Count(a => a.Name==d.Name)>1 ? $"{d.Name}  /  GPU {i+1}" : d.Name))];
 		_videoEnumerator = videoEnumerator;
 		_videoPreview = videoPreview;
 		_audioEnumerator = audioEnumerator;
 		_audioPassthrough = audioPassthrough;
+        if (ExternalSession != null) ExternalSession.Input = audioPassthrough;
 		_settingsStore = settingsStore;
 		_logger = logger;
 	}
@@ -474,15 +585,16 @@ public sealed class MainViewModel : ObservableObject
 			_logger.Info("Initializing MirrorDeck view model.");
 			Settings = await _settingsStore.LoadAsync(cancellationToken).ConfigureAwait(continueOnCapturedContext: true);
 			NormalizeSettings(syncEnhancementFromLegacyFlag: true);
-			Settings.Audio.Enabled = true;
 			SettingsPanelOpen = Settings.Window.SettingsPanelOpen;
 			if (Settings.StartMuted)
 			{
 				Settings.Audio.Muted = true;
+                Settings.Media.Muted = true;
 			}
-			await RefreshDevicesAsync(loadFormats: false, cancellationToken).ConfigureAwait(continueOnCapturedContext: true);
+			await RefreshDevicesAsync(loadFormats: true, cancellationToken).ConfigureAwait(continueOnCapturedContext: true);
 			await RefreshSavedConfigsAsync(cancellationToken).ConfigureAwait(continueOnCapturedContext: true);
-			StatusText = (((object)SelectedVideoDevice == null) ? "Devices loaded. Select a capture device to open the preview." : "Devices loaded. Preview and audio will start automatically.");
+            StatusText = SelectedVideoDevice == null ? "Devices loaded. Select a capture device to open the preview." :
+                Settings.OpenLastDeviceOnStartup ? "Devices loaded. Preview and audio will start automatically." : "Device ready. Preview stopped.";
 			_logger.Info("Initialization completed.");
 		}
 		catch (Exception ex)
@@ -596,7 +708,9 @@ public sealed class MainViewModel : ObservableObject
 				obj = SelectAutoFormatCandidate();
 			}
 			mainViewModel.SelectedVideoFormat = (VideoFormatInfo?)obj;
-			StatusText = ((VideoFormats.Count == 0) ? "Format query unavailable; Start will use the device default mode." : $"Loaded {VideoFormats.Count} formats.");
+            RestoreBeforeHdr();
+            if (MatchCaptureSignal())
+                StatusText = VideoFormats.Count == 0 ? "Format query unavailable; Start will use the device default mode." : $"Loaded {VideoFormats.Count} formats.";
 			_logger.Info($"Video format load completed: {VideoFormats.Count} formats.");
 		}
 		catch (OperationCanceledException)
@@ -617,10 +731,20 @@ public sealed class MainViewModel : ObservableObject
 		}
 	}
 
-	public async Task StartVideoAsync(nint previewHandle, int width, int height, CancellationToken cancellationToken = default(CancellationToken))
+    private MirrorDeck.App.Services.ExternalPreviewSession? ExternalSession => _videoPreview as MirrorDeck.App.Services.ExternalPreviewSession;
+    public bool PlayingMedia => ExternalSession?.IsMedia == true && IsVideoRunning;
+    public PreviewStatus? ReadStatus() => ExternalSession?.PollStatus();
+    public bool PublishRenderSettings(byte[] utf8) => ExternalSession?.PublishRenderSettings(utf8) == true;
+    public void AttachCaption(string path) => ExternalSession?.AddCaption(path);
+    public VideoDeviceInfo? ActiveSource => ExternalSession?.ActiveSource;
+    public void StartRecording(bool replay, bool app, VideoDeviceInfo? approved)
+        => ExternalSession?.StartRecording(replay, Settings.Recording.IncludeInput && !PlayingMedia, app, approved);
+    public void SendValue(PreviewCommand command, int value) => ExternalSession?.SendValue(command, value);
+
+	public async Task StartVideoAsync(nint previewHandle, int width, int height, CancellationToken cancellationToken = default(CancellationToken), MediaRequest? media = null)
 	{
 		if (_runtimeMaintenance) return;
-		if ((object)SelectedVideoDevice == null)
+		if (SelectedVideoDevice == null && media == null)
 		{
 			StatusText = "Select a video device first";
 			return;
@@ -631,9 +755,12 @@ public sealed class MainViewModel : ObservableObject
 		try
 		{
 			_videoPreview.Resize(width, height);
-            if (_runtimeMaintenance || SelectedVideoDevice == null) return;
-			Task startTask = _videoPreview.StartAsync(SelectedVideoDevice, SelectedVideoFormat, previewHandle, Settings, cancellationToken);
-			bool flag = await TryWithTimeout(startTask, StreamStartTimeout, "video preview start for " + SelectedVideoDevice.Name).ConfigureAwait(continueOnCapturedContext: true);
+            if (_runtimeMaintenance || (SelectedVideoDevice == null && media == null)) return;
+            var device = media == null ? SelectedVideoDevice! : new VideoDeviceInfo(MediaSettings.DeviceId, MediaSettings.DisplayName(media.Path));
+            Task startTask = media != null && ExternalSession != null
+                ? ExternalSession.StartMediaAsync(media, Settings, cancellationToken)
+                : _videoPreview.StartAsync(device, SelectedVideoFormat, previewHandle, Settings, cancellationToken);
+			bool flag = await TryWithTimeout(startTask, StreamStartTimeout, "video preview start for " + device.Name).ConfigureAwait(continueOnCapturedContext: true);
 			if (!startTask.IsCompleted)
 			{
 				releaseGate = false;
@@ -641,9 +768,10 @@ public sealed class MainViewModel : ObservableObject
 			}
 			if (flag)
 			{
-				StatusText = "Previewing " + SelectedVideoDevice.Name;
+				StatusText = "Previewing " + device.Name;
 				OnPropertyChanged("IsVideoRunning");
-				RememberSelections();
+                OnPropertyChanged(nameof(PlayingMedia));
+				if (media == null) RememberSelections();
 			}
 			else
 			{
@@ -681,16 +809,35 @@ public sealed class MainViewModel : ObservableObject
 	}
 
     public void SendPreviewCommand(PreviewCommand command) => _videoPreview.SendCommand(command);
+    public void NotifyPreview(string text)
+    {
+        if (IsVideoRunning && Settings.PreviewWindow.ShowNotices) ExternalSession?.Notify(text);
+    }
+    public bool ReceiveAction(PreviewCommand command, int ticket, out long value)
+    {
+        value = 0;
+        return ExternalSession?.Receive(command,ticket,out value) == true;
+    }
+    public int? PreviewProcessId => ExternalSession?.ProcessId;
+    public void SetSettingsWindow(nint handle)
+    {
+        if (ExternalSession is { } session) session.SettingsWindow = handle;
+    }
 
 	public async Task StartAudioAsync(CancellationToken cancellationToken = default(CancellationToken))
 	{
 		if (_runtimeMaintenance) return;
-		Settings.Audio.Enabled = true;
+		if (!MonitorInput || PlayingMedia) return;
 		if ((object)SelectedAudioInputDevice == null)
 		{
 			StatusText = "Select an audio input first";
 			return;
 		}
+        if (SelectedAudioOutputDevice == null && !string.IsNullOrWhiteSpace(Settings.SelectedAudioOutputDeviceId))
+        {
+            StatusText = "Saved audio output unavailable";
+            return;
+        }
 		if (!_audioStartGate.Wait(0))
 		{
 			StatusText = "Audio operation already in progress.";
@@ -769,6 +916,7 @@ public sealed class MainViewModel : ObservableObject
 
 	public void ApplyPreset(PresetDefinition preset)
 	{
+        Settings.Chain.Enabled = false;
 		Settings.Scaling.Filter = preset.ScalingFilter;
 		Settings.Scaling.IntegerScaling = preset.IntegerScaling;
 		Settings.Scaling.Sharpness = preset.Sharpness;
@@ -783,6 +931,41 @@ public sealed class MainViewModel : ObservableObject
 		OnPropertyChanged("Settings");
 		StatusText = "Preset applied: " + preset.Name;
 	}
+
+    public void RestoreBeforeHdr()
+    {
+        if (Settings is not { CaptureSourceType: CaptureSourceType.VideoDevices, Output.HdrCaptureEnabled: false } ||
+            SelectedVideoDevice is not { } card || Settings.BeforeHdr == null ||
+            !Settings.BeforeHdr.Remove(card.Id, out var prior) || prior == null || SelectedVideoFormat?.IsP010 != true) return;
+        if (VideoFormats.FirstOrDefault(f=>f.MatchesMode(prior)) is { } mode) SelectedVideoFormat = mode;
+    }
+
+    public bool MatchCaptureSignal()
+    {
+        if (!Settings.Output.HdrCaptureEnabled || Settings.CaptureSourceType != CaptureSourceType.VideoDevices ||
+            SelectedVideoDevice == null || SelectedVideoFormat?.IsP010 == true) return true;
+        var match = FindP010(SelectedVideoFormat);
+        if (match != null)
+        {
+            if (SelectedVideoFormat != null)
+                (Settings.BeforeHdr ??= new())[SelectedVideoDevice.Id] = SelectedVideoFormat;
+            SelectedVideoFormat = match;
+            StatusText = "10-bit input: " + match.DisplayName;
+            return true;
+        }
+        Settings.Output.HdrCaptureEnabled = false;
+        OnPropertyChanged(nameof(Settings));
+        StatusText = "HDR off: this device needs a raw P010 input format.";
+        return false;
+    }
+
+    private VideoFormatInfo? FindP010(VideoFormatInfo? current) => VideoFormats
+        .Where(f => f.IsP010)
+        .OrderByDescending(f => current == null || Math.Abs(current.FramesPerSecond - f.FramesPerSecond) < .1)
+        .ThenByDescending(f => current == null || current.Width == f.Width && current.Height == f.Height)
+        .ThenByDescending(f => f.FramesPerSecond)
+        .ThenByDescending(f => (long)f.Width * f.Height)
+        .FirstOrDefault();
 
 	public void SelectAutoLowLatencyFormat()
 	{
@@ -819,23 +1002,55 @@ public sealed class MainViewModel : ObservableObject
 		return Task.CompletedTask;
 	}
 
-	public async Task SaveCurrentConfigAsync(CancellationToken cancellationToken = default(CancellationToken))
+	public string ConfigTarget => Path.Combine(ConfigsPath, SanitizeConfigName(ConfigName) + ".mirrordeck.json");
+
+    public async Task SaveCurrentConfigAsync(CancellationToken cancellationToken = default(CancellationToken))
 	{
 		SyncLatencyProcessingFlag();
 		RememberSelections();
 		Directory.CreateDirectory(ConfigsPath);
 		string name = SanitizeConfigName(ConfigName);
 		string path = Path.Combine(ConfigsPath, name + ".mirrordeck.json");
-		await using (FileStream stream = File.Create(path))
-		{
-			await JsonSerializer.SerializeAsync(stream, Settings, ConfigJsonOptions, cancellationToken).ConfigureAwait(continueOnCapturedContext: true);
-		}
-		ConfigName = name;
+		string stage = Path.Combine(ConfigsPath,Guid.NewGuid().ToString("N")+".tmp");
+        try
+        {
+            await using (var stream = new FileStream(stage,FileMode.CreateNew,FileAccess.Write,FileShare.None))
+                await JsonSerializer.SerializeAsync(stream,Settings,ConfigJsonOptions,cancellationToken);
+            File.Move(stage,path,true);
+        }
+        finally { if (File.Exists(stage)) File.Delete(stage); }
+        ConfigName = name;
 		await RefreshSavedConfigsAsync(cancellationToken).ConfigureAwait(continueOnCapturedContext: true);
 		StatusText = "Config saved: " + name;
 	}
 
-	public async Task LoadConfigAsync(SavedConfigInfo config, CancellationToken cancellationToken = default(CancellationToken))
+	public async Task ApplyLookAsync(SavedConfigInfo config, CancellationToken cancellationToken = default)
+    {
+        await using var stream = File.OpenRead(config.Path);
+        var look = await JsonSerializer.DeserializeAsync<MirrorDeckSettings>(stream,ConfigJsonOptions,cancellationToken)
+            ?? throw new InvalidDataException("This profile has no settings.");
+        cancellationToken.ThrowIfCancellationRequested();
+        ApplyPictureLook(new(look.Scaling ?? new(),look.Enhancement ?? new(),look.Color ?? new(),
+            look.Picture ?? new(),look.Chain ?? new()),config.Name);
+    }
+
+    public void ApplyPictureLook(PictureLook look,string name,bool keepView=false)
+    {
+        var chain = look.Chain.Copy();
+        var scaling = look.Scaling.Copy();
+        bool fallback = ValidateFilters(scaling,chain);
+        Settings.Chain = chain;
+        Settings.Scaling = scaling;
+        Settings.Color = look.Color.Copy();
+        Settings.Enhancement = look.Enhancement.Copy();
+        Settings.Picture = look.Picture.Copy();
+        if (!keepView) Settings.Picture.View = ComparisonView.Enhanced;
+        SyncLatencyProcessingFlag();
+        RefreshSettingsBindings();
+        StatusText = fallback ? "Look applied with GPU fallbacks: " + name : "Look: " + name;
+    }
+
+    public async Task LoadConfigAsync(SavedConfigInfo config, CancellationToken cancellationToken = default(CancellationToken))
 	{
 		await using FileStream stream = File.OpenRead(config.Path);
 		MirrorDeckSettings mirrorDeckSettings = await JsonSerializer.DeserializeAsync<MirrorDeckSettings>(stream, ConfigJsonOptions, cancellationToken).ConfigureAwait(continueOnCapturedContext: true);
@@ -844,9 +1059,14 @@ public sealed class MainViewModel : ObservableObject
 			StatusText = "Config could not be loaded: " + config.Name;
 			return;
 		}
+        // The adapter belongs to this PC, not the saved profile. Switching
+        // the renderer while a preview is active would mix filter policies.
+        mirrorDeckSettings.GraphicsAdapter = Settings.GraphicsAdapter;
+        (mirrorDeckSettings.Appearance ??= new()).SoftwareSettingsWindow = Settings.Appearance.SoftwareSettingsWindow;
 		Settings = mirrorDeckSettings;
 		NormalizeSettings(syncEnhancementFromLegacyFlag: true);
 		SettingsPanelOpen = Settings.Window.SettingsPanelOpen;
+        ApplyVideoDeviceFilter();
 		ApplyDeviceSelections();
 		await LoadFormatsForSelectionAsync(cancellationToken).ConfigureAwait(continueOnCapturedContext: true);
 		UpdateAudioSettings();
@@ -887,6 +1107,7 @@ public sealed class MainViewModel : ObservableObject
 		if ((object)videoDeviceInfo != null)
 		{
 			Settings.SelectedVideoDeviceId = videoDeviceInfo.Id;
+            Settings.LastWindowIdentity = videoDeviceInfo.WindowIdentity;
 			VideoFormatInfo videoFormatInfo = SelectedVideoFormat;
 			if ((object)videoFormatInfo != null && VideoFormats.Contains(videoFormatInfo) && _formatsDeviceId == videoDeviceInfo.Id)
 			{
@@ -896,11 +1117,12 @@ public sealed class MainViewModel : ObservableObject
 				{
 					Dictionary<string, VideoFormatInfo> dictionary = (mirrorDeckSettings.VideoFormatPreferences = new Dictionary<string, VideoFormatInfo>());
 				}
-				Settings.VideoFormatPreferences[videoDeviceInfo.Id] = videoFormatInfo;
+				if (DesktopCaptureSourceIds.GetSourceType(videoDeviceInfo.Id)==CaptureSourceType.VideoDevices)
+                    Settings.VideoFormatPreferences[videoDeviceInfo.Id] = videoFormatInfo;
 			}
 		}
-		Settings.SelectedAudioInputDeviceId = SelectedAudioInputDevice?.Id;
-		Settings.SelectedAudioOutputDeviceId = SelectedAudioOutputDevice?.Id;
+        if (SelectedAudioInputDevice != null) Settings.SelectedAudioInputDeviceId = SelectedAudioInputDevice.Id;
+        if (SelectedAudioOutputDevice != null) Settings.SelectedAudioOutputDeviceId = SelectedAudioOutputDevice.Id;
 	}
 
 	private void NormalizeSettings(bool syncEnhancementFromLegacyFlag)
@@ -910,6 +1132,7 @@ public sealed class MainViewModel : ObservableObject
 		{
 			OutputSettings outputSettings = (mirrorDeckSettings.Output = new OutputSettings());
 		}
+        if (!Enum.IsDefined(Settings.Output.InputTransfer)) Settings.Output.InputTransfer = CardTransfer.Pq;
 		mirrorDeckSettings = Settings;
 		if (mirrorDeckSettings.Scaling == null)
 		{
@@ -961,20 +1184,54 @@ public sealed class MainViewModel : ObservableObject
 	private void ApplyDeviceSelections()
 	{
 		SelectedVideoDevice = Pick(VideoDevices, Settings.SelectedVideoDeviceId);
-        if (SelectedVideoDevice == null && string.IsNullOrWhiteSpace(Settings.SelectedVideoDeviceId) && Settings.OpenLastDeviceOnStartup)
+        if (SelectedVideoDevice is { WindowProcess: >0 } window &&
+            (window.WindowIdentity==null || window.WindowIdentity!=Settings.LastWindowIdentity))
+            SelectedVideoDevice = null;
+        if (SelectedVideoDevice == null && string.IsNullOrWhiteSpace(Settings.SelectedVideoDeviceId) &&
+            Settings.CaptureSourceType is CaptureSourceType.VideoDevices or CaptureSourceType.Desktop)
             SelectedVideoDevice = VideoDevices.FirstOrDefault();
-		if ((object)SelectedVideoDevice != null && DesktopCaptureSourceIds.GetSourceType(SelectedVideoDevice.Id) != Settings.CaptureSourceType)
+		if (SelectedVideoDevice != null && !MatchesSource(SelectedVideoDevice))
 		{
 			SelectedVideoDevice = null;
 		}
-		SelectedAudioInputDevice = Pick(AudioInputDevices, Settings.SelectedAudioInputDeviceId) ?? PickPreferred(AudioInputDevices, "Digital Audio Interface", "USB Audio") ?? AudioInputDevices.FirstOrDefault();
-		SelectedAudioOutputDevice = Pick(AudioOutputDevices, Settings.SelectedAudioOutputDeviceId) ?? AudioOutputDevices.FirstOrDefault();
+        SelectedAudioInputDevice = AudioSourceSelection.Choose(AudioInputDevices, Settings.SelectedAudioInputDeviceId, SelectedVideoDevice);
+        SelectedAudioOutputDevice = Pick(AudioOutputDevices, Settings.SelectedAudioOutputDeviceId)
+            ?? (string.IsNullOrWhiteSpace(Settings.SelectedAudioOutputDeviceId) ? AudioOutputDevices.FirstOrDefault() : null);
 	}
 
-	private void ApplyVideoDeviceFilter()
+	private bool MatchesSource(VideoDeviceInfo device) => Settings.CaptureSourceType == CaptureSourceType.Remote
+        ? device.RemoteClient != null
+        : DesktopCaptureSourceIds.GetSourceType(device.Id)==Settings.CaptureSourceType;
+
+    public void UpdateWindowChoices(IReadOnlyList<VideoDeviceInfo> devices)
+    {
+        if (IsRefreshingDevices || Settings.CaptureSourceType is not (CaptureSourceType.Window or CaptureSourceType.Remote)) return;
+        var choices = devices.Where(MatchesSource).ToArray();
+        if (VideoDevices.SequenceEqual(choices)) return;
+        var current = SelectedVideoDevice;
+        IsRefreshingDevices = true;
+        try
+        {
+            _allVideoDevices = _allVideoDevices.Where(d => DesktopCaptureSourceIds.GetSourceType(d.Id)==CaptureSourceType.VideoDevices)
+                .Concat(devices).ToArray();
+            Replace(VideoDevices, choices);
+            SelectedVideoDevice = current==null ? null : choices.FirstOrDefault(d=>
+                d.Id==current.Id && d.WindowProcess==current.WindowProcess && d.WindowIdentity==current.WindowIdentity &&
+                d.RemoteClient==current.RemoteClient);
+            if (current!=null && SelectedVideoDevice==null)
+            {
+                SelectedVideoFormat=null;
+                VideoFormats.Clear();
+                StatusText="Source window closed. Choose a new window.";
+            }
+        }
+        finally { IsRefreshingDevices=false; }
+    }
+
+    private void ApplyVideoDeviceFilter()
 	{
 		string id = SelectedVideoDevice?.Id ?? Settings.SelectedVideoDeviceId;
-		VideoDeviceInfo[] items = _allVideoDevices.Where((VideoDeviceInfo device) => DesktopCaptureSourceIds.GetSourceType(device.Id) == Settings.CaptureSourceType).ToArray();
+		VideoDeviceInfo[] items = _allVideoDevices.Where(MatchesSource).ToArray();
 		Replace(VideoDevices, items);
 		SelectedVideoDevice = Pick(VideoDevices, id);
 	}
@@ -1032,6 +1289,8 @@ public sealed class MainViewModel : ObservableObject
 
 	private VideoFormatInfo? SelectAutoFormatCandidate()
 	{
+        if (Settings.Output.HdrCaptureEnabled && Settings.CaptureSourceType == CaptureSourceType.VideoDevices &&
+            FindP010(null) is { } hdr) return hdr;
 		return (from format in VideoFormats
 			orderby IsCompressed(format.PixelFormat), format.FramesPerSecond descending, format.Width * format.Height descending
 			select format).FirstOrDefault();

@@ -66,6 +66,7 @@ internal static class DirectShowDeviceHelpers
 	public static string DescribePixelFormat(AMMediaType mediaType, BitmapInfoHeader bitmap)
 	{
 		Guid subType = mediaType.subType;
+        if (subType == P010) return "P010";
 		if (subType == MediaSubType.NV12)
 		{
 			return "NV12";
@@ -97,8 +98,11 @@ internal static class DirectShowDeviceHelpers
 		return $"RGB{bitmap.BitCount}";
 	}
 
+    private static readonly Guid P010 = new("30313050-0000-0010-8000-00aa00389b71");
+
 	public static string DescribeColorSpace(AMMediaType mediaType)
 	{
+        if (mediaType.subType == P010) return "10-bit YUV";
 		if (mediaType.subType == MediaSubType.NV12 || mediaType.subType == MediaSubType.YUY2 || mediaType.subType == MediaSubType.UYVY)
 		{
 			return "YUV";

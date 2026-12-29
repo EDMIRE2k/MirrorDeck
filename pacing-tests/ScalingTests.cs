@@ -43,7 +43,7 @@ internal static class ScalingTests
             Check(ReShadeBootstrapper.LocalProxyLoaded, "ReShade loaded for scaler compatibility test");
         }
         Application.SetHighDpiMode(HighDpiMode.PerMonitorV2);
-        using var window = new Form { Text = "MirrorDeck upscaler verification", ClientSize = new Size(1280, 720), StartPosition = FormStartPosition.CenterScreen, TopMost = true };
+        using var window = new Form { Text = "MirrorDeck upscaler verification", ClientSize = new Size(1280, 720), ShowInTaskbar=false, Opacity=0 };
         Exception? failure = null;
         Task? worker = null;
         window.Shown += (_, _) =>
@@ -73,15 +73,10 @@ internal static class ScalingTests
                     }
                     Bitmap Capture(byte[] data, int width, int height, bool bottomUp = false)
                     {
-                        for (int i = 0; i < 3; i++) Draw(data, width, height, bottomUp);
-                        Thread.Sleep(100);
-                        return (Bitmap)window.Invoke(() =>
-                        {
-                            var image = new Bitmap(1280, 720, PixelFormat.Format32bppArgb);
-                            using var g = Graphics.FromImage(image);
-                            g.CopyFromScreen(window.PointToScreen(Point.Empty), Point.Empty, image.Size);
-                            return image;
-                        });
+                        if (renderer is D3D11PreviewRenderer dx)
+                            return Capture11(dx, size, () => Draw(data, width, height, bottomUp));
+                        Draw(data, width, height, bottomUp);
+                        return NativeDlssTests.ReadBack((D3D12PreviewRenderer)renderer);
                     }
                     settings.Scaling.Filter = ScalingFilter.Bilinear;
                     using var baseline = Capture(pixels, 320, 240);
@@ -130,6 +125,31 @@ internal static class ScalingTests
         worker!.GetAwaiter().GetResult();
         if (failure != null) throw failure;
         Console.WriteLine($"PASS: {passed} scaling checks; evidence: {Evidence}");
+    }
+
+    private sealed class Still : IOutputSink
+    {
+        public OutputFrame? Frame;
+        public bool WantsFrame(long ticks) => true;
+        public void Fail(string message) => throw new InvalidOperationException(message);
+        public void Submit(OutputFrame frame) => Frame = frame;
+    }
+
+    private static Bitmap Capture11(D3D11PreviewRenderer renderer, Size size, Action draw)
+    {
+        var sink = new Still();
+        renderer.Snapshot = sink;
+        draw();
+        using var frame = sink.Frame ?? throw new InvalidDataException("No screenshot returned");
+        if (frame.Width != size.Width || frame.Height != size.Height || renderer.Snapshot != null)
+            throw new InvalidDataException("Screenshot dimensions or state");
+        // A bitmap wrapping pooled bytes may still share those bytes after
+        // Clone. Copy them before returning the frame to the renderer.
+        var image = new Bitmap(size.Width,size.Height,PixelFormat.Format32bppArgb);
+        var bits = image.LockBits(new Rectangle(Point.Empty,size),ImageLockMode.WriteOnly,image.PixelFormat);
+        try { Marshal.Copy(frame.Data,0,bits.Scan0,frame.Length); }
+        finally { image.UnlockBits(bits); }
+        return image;
     }
 
     private static void Benchmark(D3D12PreviewRenderer renderer, PreviewRenderSettings settings)

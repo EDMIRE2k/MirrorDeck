@@ -17,14 +17,18 @@ public partial class MainWindow
 
     private async void InstallUpdate_Click(object sender, RoutedEventArgs e)
     {
-        if (!Updates.CanInstall || _runtimeMaintenance) return;
-        if (MessageBox.Show(this, "Install the verified update and restart MirrorDeck?\n\nThe preview will close. Your settings, presets and add-ons will be kept. A backup of this version will be saved beside the application folder.",
+        if (!Updates.CanInstall || !ReadyToInstall()) return;
+        if (MessageBox.Show(this, "Extract and install the verified update here?\n\n" + Updates.InstallationDirectory + "\n\nMirrorDeck and the preview will close, the application will be replaced in this folder, then MirrorDeck will restart. Settings, presets and add-ons will be kept. A backup will be saved beside this folder.",
             "Update MirrorDeck", MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.No) != MessageBoxResult.Yes) return;
+        if (!Updates.CanInstall || !ReadyToInstall() || !ConfirmQueueExit()) return;
         BeginRuntimeOperation();
         try
         {
+            UpdatePackage.CheckInstallAccess(Updates.InstallationDirectory);
             string helper = Path.Combine(Path.GetDirectoryName(Updates.PackagePath)!, "MirrorDeck.Updater.exe");
             File.Copy(Path.Combine(AppContext.BaseDirectory, "MirrorDeck.Updater.exe"), helper, true);
+            RememberMedia();
+            await StoreStartupAsync();
             await _viewModel.BeginRuntimeMaintenanceAsync();
             CaptureWindowSettings();
             await _viewModel.SaveAsync();
@@ -44,5 +48,16 @@ public partial class MainWindow
             _closingAfterShutdown = false;
             EndRuntimeOperation();
         }
+    }
+
+    private bool ReadyToInstall()
+    {
+        if (!_loaded || _runtimeMaintenance || _closingAfterShutdown) return false;
+        if (_queueStop != null) _viewModel.StatusText = "Finish or cancel the export queue before installing an update.";
+        else if (_startingPreview || _mediaOpening || _stoppingPreview)
+            _viewModel.StatusText = "Wait for the preview to finish switching, then install the update.";
+        else if (OutputInUse()) _viewModel.StatusText = "Stop recording, replay or camera sharing before installing an update.";
+        else return true;
+        return false;
     }
 }

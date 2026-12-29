@@ -1,0 +1,35 @@
+MirrorDeck 1.1.0 | Local media components
+
+Windows handles interactive playback through MediaPlayer. Recording, replay,
+subtitle conversion and offline export use separate, replaceable processes
+in PreviewHost\MediaTools: ffmpeg.exe, ffprobe.exe and their shared libraries.
+These do not run during normal device mirroring. MirrorDeck does not install
+codecs, change PATH or download a media runtime at application startup.
+
+FFmpeg is copyright the FFmpeg developers. This package includes the
+unmodified Windows x86-64 LGPL shared build n8.1.4-54-gc9f829d653-20261228,
+compiled with --enable-version3. See licenses\ffmpeg for COPYING.LGPLv3,
+COPYING.GPLv3, LICENSE.txt and the exact build options. FFmpeg and the build
+recipes for this version are included there as separate source archives.
+The upstream recipes list their compiler, dependencies, revisions and patches.
+No warranty is provided. The tools and libraries remain independently
+replaceable under their respective licenses.
+
+Project: https://ffmpeg.org/
+Source: https://github.com/FFmpeg/FFmpeg/tree/c9f829d6537c35a5754b54464cc884e3ad4b69ac
+Build recipes: https://github.com/FFmpeg-Builds/FFmpeg-Builds/tree/a6222845551dbde93de4ada2df6b9e3b0057830a
+Binary: https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-12-28-13-27/ffmpeg-n8.1.4-54-gc9f829d653-win64-lgpl-shared-8.1.zip
+SHA256: 8f8d44699b566bdf60826ed4d30a14712f74eb28abce76cc8e7b2f7395f468f4
+
+Intel Xe Super Sampling (XeSS) SDK 3.0.2
+The unmodified x64 libxess.dll is used for XeSS Super Resolution only.
+See PreviewHost\XeSS\LICENSE.txt and third-party-programs.txt.
+SDK: https://github.com/intel/xess/releases/download/v3.0.2/XeSS_SDK_3.0.2.zip
+SHA256: 88b8a373f30e33f3558a77a93e634f11b8132fc3047ea1a8edeead32b8471990
+
+Rebuilding: run pwsh -File packaging\prepare-media.ps1 -Download once.
+The verified archives under artifacts can be retained for offline builds.
+This is an independent application, not endorsed by the suppliers above.
+Other vendor components: see NATIVE-DLSS.txt, HDR-FSR41.txt, the notices
+in PreviewHost, licenses and THIRD-PARTY-UPSCALERS.txt. Review the terms
+of the included third-party runtimes before any public redistribution.

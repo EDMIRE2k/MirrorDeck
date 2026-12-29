@@ -1,4 +1,6 @@
 Texture2D sourceTex : register(t0);
+Texture2D originalTex : register(t1);
+Texture2D lutTex : register(t2);
 SamplerState pointSampler : register(s0);
 SamplerState linearSampler : register(s1);
 
@@ -10,7 +12,19 @@ cbuffer Params : register(b0)
     float4 colorB;
     float4 processA;
     float4 processB;
+    float4 hdr;
+    float4 compare;
+    float4 region;
+    float4 framing;
+    float4 balance;
+    float4 curve;
+    float4 channels;
+    float4 grade;
+    float4 shadowMid;
+    float4 highlight;
 };
+
+#include "PictureTools.hlsl"
 
 struct VSOut
 {
@@ -113,39 +127,30 @@ float3 SampleLanczos(float2 uv)
     return weightSum > 0.0001 ? sum / weightSum : sourceTex.SampleLevel(linearSampler, uv, 0).rgb;
 }
 
-// UPSCALER_IMPLEMENTATION
+#include "Upscalers.hlsl"
 
 float3 SampleFiltered(float2 uv)
 {
     float filter = processB.x;
-    if (filter < 0.5)
+    float3 value = 0;
+    [branch] if (filter < .5) value = sourceTex.SampleLevel(pointSampler,uv,0).rgb;
+    else if (filter < 1.5) value = sourceTex.SampleLevel(linearSampler,uv,0).rgb;
+    else if (filter < 2.5) value = SampleBicubic(uv);
+    else if (filter < 3.5) value = SampleLanczos(uv);
+    else
     {
-        return sourceTex.SampleLevel(pointSampler, uv, 0).rgb;
+        value = sourceTex.SampleLevel(linearSampler,uv,0).rgb;
+        // Spatial upscalers are bypassed at native size and when either axis shrinks.
+        [branch] if (all(viewport.zw >= sourceTarget.xy) && any(viewport.zw > sourceTarget.xy) && processB.w > 0)
+        {
+            float3 scaled = value;
+            if (filter < 4.5) scaled = SampleSharpBilinear(uv);
+            else if (filter < 5.5) scaled = SampleEasu(uv);
+            else if (filter < 6.5) scaled = SampleAnimeLineArt(uv);
+            value = lerp(value,scaled,saturate(processB.w));
+        }
     }
-
-    if (filter < 1.5)
-    {
-        return sourceTex.SampleLevel(linearSampler, uv, 0).rgb;
-    }
-
-    if (filter < 2.5)
-    {
-        return SampleBicubic(uv);
-    }
-
-    if (filter < 3.5) return SampleLanczos(uv);
-
-    float3 bilinearColor = sourceTex.SampleLevel(linearSampler, uv, 0).rgb;
-    // Spatial upscalers are bypassed at native size and when either axis shrinks.
-    if (any(viewport.zw < sourceTarget.xy) || all(viewport.zw <= sourceTarget.xy) || processB.w <= 0.0)
-        return bilinearColor;
-
-    float3 scaled;
-    if (filter < 4.5) scaled = SampleSharpBilinear(uv);
-    else if (filter < 5.5) scaled = SampleEasu(uv);
-    else if (filter < 6.5) scaled = SampleAnimeLineArt(uv);
-    else return bilinearColor;
-    return lerp(bilinearColor, scaled, saturate(processB.w));
+    return value;
 }
 
 float Bayer4(int2 p)
@@ -240,7 +245,11 @@ float4 PSMain(VSOut input) : SV_Target
         return float4(0.0, 0.0, 0.0, 1.0);
     }
 
-    float2 localUv = saturate((pixel - viewport.xy) / viewport.zw);
+    float2 screenUv = saturate((pixel - viewport.xy) / viewport.zw);
+    float2 imageUv = (screenUv-.5) / framing.y + .5 + framing.zw * .5 * (1 - 1/framing.y);
+    if (framing.x < 0) imageUv.x = 1-imageUv.x;
+    [branch] if (compare.x > 1.5) return float4(ReadOriginal(imageUv),1);
+    float2 localUv = imageUv;
     if (processA.w > 0.5)
     {
         localUv.y = 1.0 - localUv.y;
@@ -248,7 +257,7 @@ float4 PSMain(VSOut input) : SV_Target
 
     float3 color = SampleFiltered(localUv);
     color = ApplyClean(color, localUv);
-    color = ApplyColor(color);
+    [branch] if (grade.x > .5) color = FinishColor(ApplyColor(color));
 
     if (processB.z < 0.5 && processB.y > 0.5)
     {
@@ -256,5 +265,5 @@ float4 PSMain(VSOut input) : SV_Target
         color += dither;
     }
 
-    return float4(saturate(color), 1.0);
+    return float4(saturate(Composite(color, imageUv, screenUv)), 1.0);
 }

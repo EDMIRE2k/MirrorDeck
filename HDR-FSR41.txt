@@ -1,0 +1,87 @@
+MirrorDeck 1.1.0 - HDR and FSR 4.1
+
+HDR capture cards
+1. Enable HDR output on the console or PC and configure your capture card.
+2. In Capture + Audio, select the card. In Display, enable HDR capture.
+   MirrorDeck looks for raw P010, preferring the current frame rate. Verify
+   the format before starting a recording. Changing HDR restarts capture.
+3. Match the signal sent by the card: PQ / BT.2020 (HDR10), HLG / BT.2020
+   or BT.709 (SDR transported over P010). Match Full input range to the card:
+   off = video range (64-940 luma), on = full (0-1023).
+4. Enable Windows HDR on the preview monitor. Turning HDR capture off will
+   try to restore the previous SDR format if the card still advertises it.
+
+HDR desktop/window capture
+Enable HDR capture in Display. Windows Graphics Capture uses linear FP16
+surfaces. This preserves desktop HDR instead of clipping it to an 8-bit image.
+An SDR application remains SDR; this does not invent HDR highlights.
+
+Output
+An FP16 scRGB swapchain uses Windows advanced-color composition. PQ is
+decoded to absolute nits and converted to linear BT.709/scRGB (80 nits=1).
+HLG uses a 1,000-nit reference display with ideal black. BT.709 uses an
+ideal-black BT.1886 display curve and scales white to the chosen paper white.
+Windows manages final display color conversion and gamut mapping. No invented
+HDR10 mastering metadata is sent. Output capability is checked periodically
+when the preview moves between monitors or Windows HDR changes.
+When HDR is unavailable, highlights are tone-mapped to SDR. Paper white and
+the manual SDR override apply live without restarting capture.
+
+Effects and saving
+By default HDR uses direct linear-light scaling; SDR picture effects are
+bypassed. Display > HDR effects is experimental and opt-in. A display-range
+working copy enters the effect chain. MirrorDeck adds the linear-light
+difference over the original HDR, tapering toward bright highlights. This
+does not turn individual models into native HDR models. Strong changes can
+still produce halos or color shifts. Use Compare to check the result.
+Motion interpolation is paused in HDR. Recordings, replays, screenshots
+and virtual camera frames are tone-mapped SDR. Requesting a copy does not
+switch the display out of HDR or run the processing chain a second time.
+
+Limitations
+P010 alone does not prove an HDR source. Match the signal actually delivered
+by the driver, not just the HDMI input. Device-specific packed formats are
+not supported. Some cards require a separate driver utility. Drivers may not
+expose P010 even when HDMI passthrough supports HDR. Unsupported formats
+report an error rather than silently converting HDR to 8-bit SDR capture.
+
+AMD FSR 4.1
+Requires a compatible AMD GPU/driver and DirectX 12 runtime. The actual rendering
+adapter is queried against the official signed AMD FSR 4.1.2 provider. The option
+is hidden if that provider is not advertised; FSR 3 is never relabeled as FSR 4.
+Enable image enhancements, select FSR 4.1, then choose the output resolution.
+Input resolution is unchanged. 1080p -> 1440p or 4K processes that actual target,
+independent of the preview window size. Sharpness updates live. Downscaling
+bypasses temporal reconstruction. ReShade must not own the preview session.
+
+Experimental capture integration
+Captured frames do not contain true geometric depth, occlusion information or
+camera jitter. MirrorDeck estimates backward image motion using a bounded GPU
+tile search, supplies an explicit flat-depth approximation and does not invent
+jitter offsets. Reactive input rejects large color mismatches where supported.
+Fast motion, disocclusions, tiny text and repeated textures can still artifact.
+This cannot promise the quality of an FSR integration inside the game engine.
+FSR is optional. No AMD frame-generation component is installed or executed.
+
+Performance and validation
+The default is low latency, two capture buffers and V-sync. The display
+queue normally allows one pending frame and can admit two under pressure.
+No CPU optical-flow computation was added. HDR uses
+more bandwidth; FSR adds GPU work and memory proportional to output resolution.
+Use a lower FSR target if the GPU cannot finish within the 16.67 ms frame budget.
+Validation on an RTX 5070 Ti covers HDR pixel values, FP16 window capture,
+fullscreen/resize, SDR fallback, GPU debug layer and existing SDR pacing.
+AMD FSR quality/performance and physical P010 capture-card HDR are not locally
+hardware-validated. Please treat these paths as beta until tested on those devices.
+
+Dependencies
+AMD FSR SDK 2.4.0, commit 7539ae8b6568ad29ed78a753404351daf3b5cca7.
+amd_fidelityfx_upscaler_dx12.dll, AMD-signed, SHA256:
+AAD4FCCCCB29084A655F9A4F9F613BD22C8C03FB4A0F8840148CC6543B4CCACE
+Redistribution license: PreviewHost/Fsr41/LICENSE.md.
+Microsoft DirectShow base classes: PreviewHost/HDR-CAPTURE-LICENSE.txt.
+
+References
+https://gpuopen.com/manuals/fsr_sdk/techniques/super-resolution-ml/
+https://learn.microsoft.com/en-us/windows/win32/direct3darticles/high-dynamic-range
+https://learn.microsoft.com/en-us/windows/win32/directshow/sample-grabber-filter

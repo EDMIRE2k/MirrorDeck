@@ -1,4 +1,4 @@
-Feature-18 parameter contract reference:
+Feature-18 parameter contract and neural-edit temporal-filter reference:
 https://github.com/williamstosh/RenoDX-DLSSNR-Nexus
 Commit 1e725d07a578157294b957b5adbe59bb0235f258
 

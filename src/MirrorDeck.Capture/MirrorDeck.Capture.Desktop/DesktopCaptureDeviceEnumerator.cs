@@ -61,13 +61,10 @@ public sealed class DesktopCaptureDeviceEnumerator : IVideoDeviceEnumerator
 			}, IntPtr.Zero);
 			foreach (WindowInfo item in EnumerateWindows(cancellationToken))
 			{
-				devices.Add(new VideoDeviceInfo($"{"mirrordeck:window:"}{((IntPtr)item.Handle).ToInt64():X}", "Window Capture: " + item.Title));
-			}
-			foreach (WindowInfo item2 in EnumerateGameWindows(cancellationToken))
-			{
-				devices.Add(new VideoDeviceInfo($"{"mirrordeck:game:"}{((IntPtr)item2.Handle).ToInt64():X}", "Game Capture: " + item2.Title));
-			}
-			return devices.DistinctBy((VideoDeviceInfo device) => device.Id, StringComparer.OrdinalIgnoreCase).ToArray();
+                var device=DescribeWindow(item.Handle,item.Title);
+                if (device!=null) devices.Add(device);
+            }
+            return devices.DistinctBy((VideoDeviceInfo device) => device.Id, StringComparer.OrdinalIgnoreCase).ToArray();
 		}), cancellationToken);
 	}
 
@@ -131,32 +128,73 @@ public sealed class DesktopCaptureDeviceEnumerator : IVideoDeviceEnumerator
 		return windows.OrderBy((WindowInfo window) => window.Title, StringComparer.CurrentCultureIgnoreCase);
 	}
 
-	private static IEnumerable<WindowInfo> EnumerateGameWindows(CancellationToken cancellationToken)
-	{
-		HashSet<nint> processWindows = new HashSet<nint>();
-		Process[] processes = Process.GetProcesses();
-		foreach (Process process in processes)
-		{
-			cancellationToken.ThrowIfCancellationRequested();
-			try
-			{
-				if (process.MainWindowHandle != IntPtr.Zero)
-				{
-					processWindows.Add(process.MainWindowHandle);
-				}
-			}
-			catch
-			{
-			}
-			finally
-			{
-				process.Dispose();
-			}
-		}
-		return from window in EnumerateWindows(cancellationToken)
-			where processWindows.Contains(window.Handle)
-			select window;
-	}
+    public static string? IdentifyClient(string process,string title,bool browser)
+    {
+        return process.ToLowerInvariant() switch
+        {
+            "moonlight" or "moonlight-qt" => "Moonlight",
+            "remoteplay" or "psremoteplay" or "chiaki" or "chiaki-ng" or "chiaki4deck" => "PlayStation",
+            "xboxpcapp" or "xboxapp" or "xbox" or "xbplay" or "greenlight" => "Xbox",
+            "mstsc" or "msrdc" or "windowsapp" => "Remote Desktop",
+            "steamlink" or "streaming_client" => "Steam Link",
+            "parsecd" or "parsec" => "Parsec",
+            "geforcenow" => "GeForce NOW",
+            _ when browser && title.Contains("Xbox",StringComparison.OrdinalIgnoreCase) &&
+                (title.Contains("Remote Play",StringComparison.OrdinalIgnoreCase) ||
+                title.Contains("Cloud Gaming",StringComparison.OrdinalIgnoreCase)) => "Xbox in browser",
+            _ => null
+        };
+    }
+
+    public static bool ShowClient(VideoDeviceInfo source)
+    {
+        if (source.RemoteClient==null || !MatchesWindow(source)) return false;
+        var handle=TryParseWindowHandle(source.Id);
+        if (IsIconic(handle)) ShowWindowAsync(handle,9); // SW_RESTORE
+        return SetForegroundWindow(handle);
+    }
+
+    [DllImport("user32.dll")]
+    private static extern bool IsIconic(nint window);
+    [DllImport("user32.dll")]
+    private static extern bool ShowWindowAsync(nint window,int command);
+    [DllImport("user32.dll")]
+    private static extern bool SetForegroundWindow(nint window);
+
+    public static bool MatchesWindow(VideoDeviceInfo source)
+    {
+        var handle=TryParseWindowHandle(source.Id);
+        if (handle==0 || !IsCandidateWindow(handle)) return false;
+        var current=DescribeWindow(handle,GetWindowTitle(handle));
+        return current!=null && source.WindowProcess==current.WindowProcess &&
+            (source.WindowIdentity==null || source.WindowIdentity==current.WindowIdentity) &&
+            source.RemoteClient==current.RemoteClient;
+    }
+
+    private static VideoDeviceInfo? DescribeWindow(nint handle,string title)
+    {
+        GetWindowThreadProcessId(handle,out var pid);
+        if (pid==0 || pid==Environment.ProcessId) return null;
+        string? identity=null;
+        string name="";
+        try
+        {
+            using var process=Process.GetProcessById((int)pid);
+            name=process.ProcessName;
+            if (name.StartsWith("MirrorDeck.",StringComparison.OrdinalIgnoreCase)) return null;
+            identity=$"{pid}-{process.StartTime.ToUniversalTime().Ticks}-{handle.ToInt64():X}";
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or ArgumentException or System.ComponentModel.Win32Exception) { }
+        bool browser=name.ToLowerInvariant() is "chrome" or "msedge" or "firefox" or "brave" or "vivaldi" or "opera" or "arc";
+        var client=IdentifyClient(name,title,browser);
+        return new VideoDeviceInfo($"{DesktopCaptureSourceIds.WindowPrefix}{handle.ToInt64():X}",client==null ? title : $"{client}  /  {title}")
+        {
+            WindowProcess=(int)pid, WindowIdentity=identity, RemoteClient=client, IsBrowser=browser
+        };
+    }
+
+    [DllImport("user32.dll")]
+    private static extern uint GetWindowThreadProcessId(nint window,out uint processId);
 
 	private static bool IsCandidateWindow(nint handle)
 	{

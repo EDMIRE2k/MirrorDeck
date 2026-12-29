@@ -70,6 +70,8 @@ public sealed class OptionLabelConverter : IValueConverter
 				ScalingFilter.NearestNeighbor => "Nearest neighbor",
 				ScalingFilter.SharpBilinear => "Sharp bilinear - pixel art",
 				ScalingFilter.FsrEasu => "FSR 1 EASU - edge-adaptive",
+                ScalingFilter.Fsr41 => "FSR 4.1 - AMD temporal capture (experimental)",
+                ScalingFilter.XeSS => "Intel XeSS-SR - temporal capture (experimental)",
 				ScalingFilter.AnimeLineArt => "Anime line art - Anime4K lite",
 				ScalingFilter.Dlss45 => "DLSS 4.5 - native RTX (experimental)",
                 ScalingFilter.Dlss5 => "DLSS 5 - neural rendering (experimental)",

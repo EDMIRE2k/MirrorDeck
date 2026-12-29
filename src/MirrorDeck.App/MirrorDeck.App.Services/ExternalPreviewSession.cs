@@ -25,7 +25,98 @@ public sealed class ExternalPreviewSession : IVideoPreviewSession, IAsyncDisposa
 
 	private readonly object _sync = new object();
 
-	private Process? _process;
+	private volatile Process? _process;
+    private PreviewStatusChannel? _channel;
+    private volatile byte[]? _renderSnapshot;
+    public nint SettingsWindow { get; set; }
+    public IAudioPassthroughSession? Input { get; set; }
+    private RecordingAudio? _tap;
+    private bool _encoding;
+    private int _recordRequest;
+    private long _requestedAt;
+
+    private void EndAudio()
+    {
+        if (Input != null) Input.RecordingTap = null;
+        _tap?.Dispose();
+        _tap = null;
+    }
+
+    public void StartRecording(bool replay, bool audio, bool app, VideoDeviceInfo? approved)
+    {
+        lock (_sync)
+        {
+            if (_encoding || _channel == null || _process is not { HasExited: false }) return;
+            if (app && (approved == null || !ReferenceEquals(approved, ActiveSource) ||
+                !IsMedia && (approved.WindowIdentity == null || !MirrorDeck.Capture.Desktop.DesktopCaptureDeviceEnumerator.MatchesWindow(approved))))
+                throw new InvalidOperationException("The source changed. Check the preview before recording.");
+            if (!app && audio && !IsMedia && Input is { IsRunning: true })
+            {
+                _tap = new RecordingAudio(_channel.Name, true);
+                Input.RecordingTap = _tap;
+            }
+            _recordRequest = SendValue(replay ? PreviewCommand.ArmReplay : PreviewCommand.Record, app ? 2 : _tap != null ? 1 : 0);
+            _requestedAt = Environment.TickCount64;
+            _encoding = _recordRequest > 0;
+            if (!_encoding)
+            {
+                EndAudio();
+                throw new InvalidOperationException("Preview unavailable. Wait for the first frame and try again.");
+            }
+        }
+    }
+    public bool IsMedia { get; private set; }
+    public VideoDeviceInfo? ActiveSource { get; private set; }
+    public PreviewStatus? PollStatus()
+    {
+        if (!Monitor.TryEnter(_sync)) return null;
+        try
+        {
+            var status = _process is { HasExited:false } ? _channel?.Read() : null;
+            if (_encoding && (status?.Recording.State == RecorderState.Idle &&
+                (status.RecordingRequest == _recordRequest || Environment.TickCount64 - _requestedAt > 6000) ||
+                _process?.HasExited == true))
+            {
+                _encoding = false;
+                EndAudio();
+            }
+            return status;
+        }
+        finally { Monitor.Exit(_sync); }
+    }
+
+    public bool Receive(PreviewCommand command, int ticket, out long value)
+    {
+        value = 0;
+        if (!Monitor.TryEnter(_sync)) return false;
+        try { return _process is { HasExited: false } && _channel?.TryReceive(command,ticket,out value) == true; }
+        finally { Monitor.Exit(_sync); }
+    }
+
+    public int? ProcessId
+    {
+        get
+        {
+            var process = _process;
+            try { return process is { HasExited: false } ? process.Id : null; }
+            catch (InvalidOperationException) { return null; }
+        }
+    }
+
+    public bool PublishRenderSettings(byte[] snapshot)
+    {
+        // Keep the first revision available even while a previous host exits.
+        _renderSnapshot = snapshot;
+        if (!Monitor.TryEnter(_sync)) return false;
+        try
+        {
+            if (_channel == null || _process is not { HasExited:false }) return false;
+            _channel.PublishRenderSettings(snapshot);
+            SendCommand(PreviewCommand.SettingsChanged);
+            return true;
+        }
+        finally { Monitor.Exit(_sync); }
+    }
 
 	private int _lastWidth = 1280;
 
@@ -33,17 +124,9 @@ public sealed class ExternalPreviewSession : IVideoPreviewSession, IAsyncDisposa
 
 	public static string RenderSettingsPath => MirrorDeckStorage.GetPreviewRenderSettingsPath();
 
-	public bool IsRunning
-	{
-		get
-		{
-			lock (_sync)
-			{
-				Process process = _process;
-				return process != null && !process.HasExited;
-			}
-		}
-	}
+    // A recording can take several seconds to finish. A WPF binding must
+    // never wait for the process shutdown critical section.
+    public bool IsRunning => ProcessId.HasValue;
 
 	public static string PreviewHostDirectory => Path.GetDirectoryName(ResolvePreviewHostPath());
 
@@ -53,14 +136,23 @@ public sealed class ExternalPreviewSession : IVideoPreviewSession, IAsyncDisposa
 	}
 
 	public Task StartAsync(VideoDeviceInfo device, VideoFormatInfo? format, nint previewHandle, MirrorDeckSettings settings, CancellationToken cancellationToken = default(CancellationToken))
+        => StartCoreAsync(device, format, settings, null, cancellationToken);
+
+    public Task StartMediaAsync(MediaRequest media, MirrorDeckSettings settings, CancellationToken cancellationToken)
+        => StartCoreAsync(new VideoDeviceInfo(MediaSettings.DeviceId, MediaSettings.DisplayName(media.Path)), null, settings, media, cancellationToken);
+
+    private Task StartCoreAsync(VideoDeviceInfo device, VideoFormatInfo? format, MirrorDeckSettings settings, MediaRequest? media, CancellationToken cancellationToken)
 	{
 		return Task.Run(() =>
 		{
 			cancellationToken.ThrowIfCancellationRequested();
 			lock (_sync)
 			{
-				StopInternal(killOnly: false);
-				string text = ResolvePreviewHostPath();
+				if (device.WindowProcess > 0 && !MirrorDeck.Capture.Desktop.DesktopCaptureDeviceEnumerator.MatchesWindow(device))
+                    throw new InvalidOperationException("This window changed. Rescan and choose the source again.");
+                StopInternal(killOnly: false);
+                ActiveSource = device;
+                string text = ResolvePreviewHostPath();
 				ProcessStartInfo processStartInfo = new ProcessStartInfo
 				{
 					FileName = text,
@@ -69,6 +161,15 @@ public sealed class ExternalPreviewSession : IVideoPreviewSession, IAsyncDisposa
 				};
 				processStartInfo.ArgumentList.Add("--device");
 				processStartInfo.ArgumentList.Add(device.Id);
+                _channel = new PreviewStatusChannel { LocalWindow=SettingsWindow };
+                if (_renderSnapshot is { } snapshot) _channel.PublishRenderSettings(snapshot);
+                processStartInfo.Environment["MIRRORDECK_STATUS"] = _channel.Name;
+                if (device.WindowIdentity != null)
+                    processStartInfo.Environment["MIRRORDECK_WINDOW"] = device.WindowIdentity;
+                else processStartInfo.Environment.Remove("MIRRORDECK_WINDOW");
+                IsMedia = media != null;
+                if (media != null)
+                    processStartInfo.Environment["MIRRORDECK_MEDIA"] = System.Text.Json.JsonSerializer.Serialize(media);
 				if ((object)format != null)
 				{
 					processStartInfo.ArgumentList.Add("--format");
@@ -90,6 +191,7 @@ public sealed class ExternalPreviewSession : IVideoPreviewSession, IAsyncDisposa
 					processStartInfo.ArgumentList.Add("--capture-cursor");
 				}
 				_process = Process.Start(processStartInfo) ?? throw new InvalidOperationException("MirrorDeck preview host process could not be started.");
+                if (_renderSnapshot is { } latest) _channel.PublishRenderSettings(latest);
                 var launched = _process;
 				_process.EnableRaisingEvents = true;
 				_process.Exited += (object? _, EventArgs _) =>
@@ -122,14 +224,39 @@ public sealed class ExternalPreviewSession : IVideoPreviewSession, IAsyncDisposa
         // changing outer bounds here would also shrink a fullscreen preview.
 	}
 
-    public void SendCommand(PreviewCommand command)
+    public void SendCommand(PreviewCommand command) => SendValue(command, 0);
+
+    public void Notify(string text)
+    {
+        if (!Monitor.TryEnter(_sync)) return;
+        try
+        {
+            if (_channel!=null) SendValue(PreviewCommand.Notice,_channel.SetNotice(text));
+        }
+        finally { Monitor.Exit(_sync); }
+    }
+
+    public void AddCaption(string path)
     {
         lock (_sync)
         {
-            if (_process == null || _process.HasExited) return;
-            _process.Refresh();
-            if (_process.MainWindowHandle != 0) PostMessage(_process.MainWindowHandle, 0x804d, (nint)command, 0);
+            _channel?.SendCaption(path);
+            SendCommand(PreviewCommand.LoadCaption);
         }
+    }
+
+    public int SendValue(PreviewCommand command, int value)
+    {
+        if (!Monitor.TryEnter(_sync)) return 0;
+        try
+        {
+            if (_channel == null || _process == null || _process.HasExited) return 0;
+            nint window = _channel.RemoteWindow(_process.Id);
+            if (window == 0) return 0;
+            int ticket = _channel.Issue(command,value);
+            return PostMessage(window, 0x804d, (nint)command, ticket) ? ticket : 0;
+        }
+        finally { Monitor.Exit(_sync); }
     }
     [DllImport("user32.dll")]
     private static extern bool PostMessage(nint hwnd, uint message, nint wParam, nint lParam);
@@ -141,6 +268,13 @@ public sealed class ExternalPreviewSession : IVideoPreviewSession, IAsyncDisposa
 
 	private void StopInternal(bool killOnly)
 	{
+        ActiveSource = null;
+        int timeout = _encoding ? 18000 : 4000;
+        EndAudio();
+        _encoding = false;
+        using var closingChannel = _channel;
+        _channel = null;
+        IsMedia = false;
 		if (_process == null)
 		{
 			return;
@@ -155,8 +289,19 @@ public sealed class ExternalPreviewSession : IVideoPreviewSession, IAsyncDisposa
 			}
 			if (!killOnly)
 			{
-				_process.CloseMainWindow();
-				if (_process.WaitForExit(3000))
+                if (_process.MainWindowHandle == 0)
+                {
+                    if (_process.WaitForExit(100)) { exited = true; return; }
+                    try { _process.WaitForInputIdle(1000); } catch (InvalidOperationException) { }
+                    _process.Refresh();
+                }
+                if (!_process.HasExited)
+                {
+                    _logger.Info($"Closing paired host pid={_process.Id}.");
+                    var host = closingChannel?.RemoteWindow(_process.Id) ?? 0;
+                    if (host==0 || !PostMessage(host,0x10,0,0)) _process.CloseMainWindow();
+                }
+				if (_process.WaitForExit(timeout))
 				{
 					exited = true;
 					_logger.Info("External preview host closed.");

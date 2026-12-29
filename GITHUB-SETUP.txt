@@ -1,14 +1,14 @@
-MirrorDeck 1.0.36 - GitHub and release setup
+MirrorDeck 1.1.0 - GitHub and release setup
 Repository: https://github.com/EDMIRE2k/MirrorDeck
 
 WHAT IS READY
-- github-ready-1.0.36 is a local clone of your existing repository with
-  source, tests, packaging files and this guide. Nothing was pushed.
-- MirrorDeck-1.0.36-win-x64.zip is the clean-default portable release.
-- MirrorDeck-1.0.36-BuildInputs-PRIVATE.zip contains the local build
-  dependencies. Keep it private; do not upload it as repository source.
-- The local test folder preserves your prior settings separately from
-  the clean release ZIP. Do not publish your personal test folder.
+- MirrorDeck-1.1.0-Source.zip contains a clean source snapshot. It is
+  not a clone or a substitute for a backup. Nothing was pushed.
+- MirrorDeck-1.1.0-win-x64.zip and .zip.sha256 are the clean portable
+  candidate and its checksum. These are the two release assets.
+- MirrorDeck-1.1.0-BuildInputs-PRIVATE.zip contains dependencies for
+  your local build only. Do NOT publish it or commit its contents.
+- The separate personal test folder keeps your settings. Never publish it.
 
 BEFORE PUBLICATION
 Review redistribution rights for every bundled dependency, especially
@@ -19,25 +19,32 @@ proxy or installer is included. Legacy add-ons/presets are retained.
 Review git diff and the ZIP for private data before publishing.
 
 PUBLISH SOURCE (GITHUB DESKTOP)
-1. Add the existing local repository github-ready-1.0.36 to GitHub Desktop.
-2. Review the changed files. Do not add build inputs, DLLs, models, settings,
-   logs, screenshots, backups, artifacts or portable ZIPs. .gitignore
-   excludes these. Keep the existing LICENSE from your repository.
-3. Commit with a message such as "MirrorDeck 1.0.36 native NR and updates".
-4. Push origin/main after reviewing. The repository is already public.
+1. Clone EDMIRE2k/MirrorDeck to a new folder and create a review branch.
+   Do not copy over an old clone containing uncommitted changes.
+2. Extract MirrorDeck-1.1.0-Source.zip to a separate working directory.
+   Copy the source, tests, scripts and docs into the fresh clone, leaving
+   its .git folder and LICENSE alone. Alternatively, in the source folder:
+   pwsh -File packaging/prepare-github.ps1 -Destination C:\Build\FreshClone
+   This copies the covered paths, not deletions. Review obsolete files
+   and merge the guide into README.md manually if using an existing repo.
+3. Review changes, including .gitignore. Never add build inputs, DLLs,
+   models, settings, logs, media, LUTs, backups, artifacts or portable ZIPs.
+4. Commit, push the branch and merge it after review and local testing.
 
 PUBLISH THE PORTABLE
 1. Open https://github.com/EDMIRE2k/MirrorDeck/releases/new
-2. Create tag v1.0.36 on the source commit you just pushed.
-3. Title: MirrorDeck 1.0.36. Use RELEASE-NOTES-1.0.36.txt for the description.
-4. Attach MirrorDeck-1.0.36-win-x64.zip and its .sha256 file.
+2. Create tag v1.1.0 on the source commit you just pushed. Keep previous releases intact.
+3. Title: MirrorDeck 1.1.0. Use RELEASE-NOTES-1.1.0.txt for the description.
+4. Attach MirrorDeck-1.1.0-win-x64.zip and its .sha256 file.
 5. Save as a draft while checking the asset. When ready, publish as a
    stable release and mark it Latest. Do not mark it prerelease for the
    stable updater. GitHub's auto-generated source ZIP is NOT the app.
 6. Check that the GitHub asset digest is sha256:<64 hexadecimal digits>.
    The updater refuses to install assets without a matching digest.
-7. Open Updates in MirrorDeck. 1.0.36 should report up to date. To test
-   an offered upgrade, publish a genuinely newer build (e.g. 1.0.37).
+7. Open Updates in an earlier MirrorDeck version. It should offer 1.1.0 after publication.
+   Download, then Install and restart. Extraction and replacement happen
+   automatically in the existing application folder. No manual unzip is needed.
+   A client already running 1.1.0 should report up to date.
 
 Do not commit the portable ZIP to Git. GitHub blocks individual Git
 files over 100 MiB; use release assets for binaries:
@@ -51,13 +58,18 @@ BUILD FROM THE SOURCE CLONE
 Install PowerShell 7, .NET 10 SDK (targets .NET 8), CMake 3.24 or newer,
 and Visual Studio 2022 Build Tools with Desktop development with C++ and
 Windows SDK. Use an x64 developer shell with cmake, dotnet and MSVC on PATH.
-Extract the PRIVATE build-input archive into the clone: it supplies lib,
-native/vendor and artifacts/NR-runtime-verified. These stay gitignored.
-Extract the clean portable ZIP elsewhere as a self-contained template.
-Then, from the clone:
+Extract MirrorDeck-1.1.0-Source.zip (or use your updated clone). Unpack
+the PRIVATE build-input archive into the same folder: it supplies lib,
+native/vendor, artifacts/NR-runtime-verified and pinned FFmpeg/XeSS ZIPs.
+These stay gitignored. Only the FFmpeg/XeSS caches can be fetched again
+with: pwsh -File packaging/prepare-media.ps1 -Download
+Extract the clean 1.1.0 portable ZIP elsewhere as a runtime template.
+Below, C:\Build\Template is the folder containing MirrorDeck.App.exe.
+Use a new output path and a separate empty Release directory.
 
-pwsh -File build-portable.ps1 -TemplateDirectory C:\Build\MirrorDeck-template -OutputDirectory C:\Build\MirrorDeck-1.0.36-win-x64 -CleanDefaults
-dotnet run --project update-tests/MirrorDeck.UpdateTests.csproj -c Release
+pwsh -File build-portable.ps1 -TemplateDirectory C:\Build\Template -OutputDirectory C:\Build\MirrorDeck-1.1.0-win-x64 -CleanDefaults
+pwsh -File packaging/make-archives.ps1 -PortableDirectory C:\Build\MirrorDeck-1.1.0-win-x64 -DownloadDirectory C:\Build\Release -SkipBuildInputs
+dotnet run --project update-tests/MirrorDeck.UpdateTests.csproj -c Release -- --package C:\Build\Release\MirrorDeck-1.1.0-win-x64.zip
 dotnet build tests/MirrorDeck.RecoveryTests.csproj -c Release
 dotnet build pacing-tests/MirrorDeck.PacingTests.csproj -c Release
 
@@ -70,7 +82,7 @@ Update App and PreviewHost Properties/AssemblyInfo.cs FileVersion and
 InformationalVersion; keep the existing AssemblyVersion for compatibility.
 Update the output folder/version in build-portable.ps1 and its generated
 MirrorDeck.release.json. The tag, manifest and exact asset filename must
-agree: v1.0.37, version 1.0.37, MirrorDeck-1.0.37-win-x64.zip, for example.
+agree: v1.1.0, version 1.1.0, MirrorDeck-1.1.0-win-x64.zip, for example.
 Package the folder with its manifest, compute SHA-256, test and publish.
 
 UPDATER BEHAVIOR AND RECOVERY
@@ -85,7 +97,7 @@ Signed CDN query strings are omitted from the displayed connection URL.
 The asset size and SHA-256 are verified before it becomes installable.
 The worker re-verifies the same locked archive, validates paths and the
 manifest, waits for the app to close, stages the new directory, retains
-existing settings, configs, INIs, add-ons, shaders and external proxies,
+existing settings, local queue, LUTs, configs, INIs, add-ons, shaders and external proxies,
 and retains a complete sibling .backup-* directory. Installed storage
 mode stays installed; portable mode stays portable. No rollback copy is
 automatically deleted. Allow enough free disk space for package, extracted
@@ -103,5 +115,7 @@ Trust still depends on your GitHub account and release assets. Enable 2FA.
 VERIFICATION SCOPE
 Automated package, checksum, unsafe-path, source restriction, defaults,
 settings preservation, WPF layout and native GPU tests run locally.
-There is no public stable release yet, so a production online upgrade
-cannot be demonstrated until a later version is published.
+The standalone worker has also been tested with a wrapped ZIP, custom
+folder names containing spaces and an installation on a different drive.
+An online upgrade via GitHub requires a published release. Verify on a
+disposable install before recommending an update to everyone.

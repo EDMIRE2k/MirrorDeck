@@ -1,0 +1,41 @@
+MirrorDeck 1.0.38 - DLSS 5 motion stability
+
+- Stabilizes the neural edit using optical-flow reprojection and bounded
+  neighborhood history. Current capture detail is not temporally averaged.
+- Rejects history at disocclusions and off-screen regions; initialization,
+  resizing, re-enabling and neural-control changes reset history.
+- Antialiases the reduced neural working input to reduce fine-pattern shimmer.
+- Stops replacing unreliable moving NR guide blocks with stationary vectors.
+- Preserves settings, presets, add-ons, native SR and ReShade compatibility.
+  ReShade remains uninstalled by default. Capture/presentation pacing is unchanged.
+
+Verification on RTX 5070 Ti, DirectX 12 debug layer:
+Synthetic 960x540 source / 360p NR, single pass, default intensity/strengths.
+Motion-compensated neural-edit variation (8-bit units), before -> after:
+  Static:          0.725 -> 0.132
+  0.75-pixel pan:   0.966 -> 0.478
+  3-pixel pan:      1.017 -> 0.362
+Stationary overlay variation fell from 0.84-1.14 to 0.17-0.20 during pans.
+The mean visible neural edit retained 84-86% of its previous magnitude in
+the moving tests, rather than disabling the effect. Black cuts passed.
+These are synthetic measurements, not a percentage improvement for all games.
+
+1080p source / 720p NR / 4K surface, single pass:
+GPU-complete wall time median 6.61 ms, p95 9.96 ms in a short synthetic test.
+The 1080p/60 Hz capture smoke test held 59.85-60.17 submitted FPS after
+warm-up at fullscreen 1440p, with live style/intensity changes. These are
+CPU-side submission metrics, not a guarantee of perfect display scanout.
+75 native SR regression checks, stationary menus and text transitions
+passed; the DirectX debug layer reported no errors or corruption.
+Two additional FP16 working-size history textures use about 14 MiB at 720p.
+One working-size GPU pass is added, but no extra capture frame is queued.
+This temporal filter has a short settling response in the enhancement only.
+Repeated passes remain expensive: 3x/4x can exceed the 60 FPS budget here.
+
+Captured video still lacks engine motion vectors and geometric depth.
+Fast occlusion, compression and neural hallucination can still produce
+artifacts. This is not a guarantee of flicker-free output or 60 FPS on
+every RTX card. Test with your moving game capture; single pass is recommended.
+
+Upgrade: use the built-in updater after this version is published, or
+test the separate portable folder. Keep the old build/settings as backup.
